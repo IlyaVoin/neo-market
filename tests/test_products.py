@@ -72,11 +72,23 @@ class TestCreateProduct:
         assert data["seller_id"] != str(different_seller_id)
 
     @pytest.mark.asyncio
-    async def test_missing_images_returns_400(
+    @pytest.mark.parametrize(
+        ("optional_fields", "expected_slug"),
+        [
+            pytest.param({}, "test-product", id="missing-images"),
+            pytest.param({"images": []}, "test-product", id="empty-images"),
+            pytest.param({"slug": "custom-slug"}, "custom-slug", id="custom-slug"),
+            pytest.param({"slug": None}, None, id="null-slug"),
+            pytest.param({"slug": "x" * 256}, "x" * 256, id="long-slug"),
+        ],
+    )
+    async def test_create_product_accepts_optional_images_and_slug(
         self,
         client: AsyncClient,
         valid_token: str,
         test_category: Category,
+        optional_fields: dict,
+        expected_slug: str | None,
     ):
         response = await client.post(
             "/api/v1/products",
@@ -84,14 +96,24 @@ class TestCreateProduct:
                 "title": "Test Product",
                 "description": "Test Description",
                 "category_id": str(test_category.id),
+                **optional_fields,
             },
             headers={"Authorization": f"Bearer {valid_token}"},
         )
 
-        assert response.status_code == 400
+        assert response.status_code == 201
         data = response.json()
-        assert data["code"] == "INVALID_REQUEST"
-        assert data["message"] == "At least one image is required"
+        assert data["status"] == "CREATED"
+        assert data["images"] == []
+        assert data["skus"] == []
+        assert data["slug"] == expected_slug
+
+        saved = await client.get(
+            f"/api/v1/products/{data['id']}",
+            headers={"Authorization": f"Bearer {valid_token}"},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["slug"] == expected_slug
 
     @pytest.mark.asyncio
     async def test_missing_category_returns_400(

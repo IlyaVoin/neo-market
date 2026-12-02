@@ -57,11 +57,6 @@ def _map_validation_error(errors: list[dict]) -> str:
             return "title is required"
         if error_type == "string_too_short" or "at least" in msg:
             return "title must be 1-255 characters"
-    elif "images" in field:
-        if error_type == "missing" or "Field required" in msg:
-            return "At least one image is required"
-        if "min_length" in error_type or "at least" in msg:
-            return "At least one image is required"
     elif "category_id" in field:
         # Per canon: missing category_id or invalid UUID both return "Category not found" or "category_id must be a valid UUID"
         # The test expects "Category not found" for missing field

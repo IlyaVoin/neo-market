@@ -34,12 +34,16 @@ class ProductService:
     ) -> ProductResponse:
         await self._validate_category(product_data.category_id)
 
+        slug = product_data.slug
+        if "slug" not in product_data.model_fields_set:
+            slug = self._generate_slug(product_data.title)
+
         product = Product(
             seller_id=seller_id,
             category_id=product_data.category_id,
             title=product_data.title,
             description=product_data.description,
-            slug=self._generate_slug(product_data.title),
+            slug=slug,
         )
 
         self.session.add(product)

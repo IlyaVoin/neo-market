@@ -128,7 +128,7 @@ ruff check src tests
 | PATCH | `/{product_id}` | Обновить товар | 200 |
 | DELETE | `/{product_id}` | Мягкое удаление (`deleted=true`) | 204 |
 
-**POST — тело:** `title` (1–255), `description` (1–5000), `category_id` (UUID), `images` (≥1 `{url, ordering}`), `characteristics? [{name,value}]`.
+**POST — тело.** Обязательны `title` (1–255), `description` (1–5000) и `category_id` (UUID). `images` (массив `{url, ordering}`) и `characteristics` (массив `{name, value}`) по умолчанию пустые. `slug` принимает строку или `null`. Если поле пропущено, сервер формирует его из названия.
 **PATCH — тело:** частичное обновление (`title`, `description`, `category_id`, `images`, `characteristics`).
 **Ошибки:** 400 (валидация/категория), 401 (нет/невалидный JWT), 403 (HARD_BLOCKED: «Cannot edit/delete hard-blocked product»), 404 (не найдено/чужой товар).
 
@@ -272,7 +272,7 @@ ruff check src tests
 ## Definition of Done (DoD)
 
 ### B2B-1: Создание товара — `test_products.py`
-- [x] `create_product_returns_201`, `seller_id_taken`, `missing_images`, `missing_category` — канонические тесты
+- [x] Создание в статусе `CREATED`, необязательные `images` и `slug` по OpenAPI, проверка категории
 - [x] `seller_id` только из JWT `sub` (защита от IDOR)
 
 ### B2B-2: Создание SKU — `test_skus.py`
