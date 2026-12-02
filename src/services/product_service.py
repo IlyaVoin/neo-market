@@ -153,13 +153,21 @@ class ProductService:
         if product is None or product.status != ProductStatus.MODERATED or product.deleted:
             raise ValueError("Product not found")
 
+        available_prices = [sku.price for sku in product.skus if sku.active_quantity > 0]
         return ProductCardResponse(
             id=product.id,
             slug=product.slug,
             title=product.title,
+            name=product.title,
+            min_price=min(available_prices, default=0),
+            has_stock=bool(available_prices),
             description=product.description,
             status=product.status.value,
-            images=[ProductImageResponse.model_validate(image) for image in product.images],
+            images=[
+                {"id": image.id, "url": image.url, "ordering": image.ordering}
+                for image in product.images
+            ],
+            attributes={char.name: char.value for char in product.characteristics},
             characteristics=[
                 ProductCharacteristicResponse.model_validate(char)
                 for char in product.characteristics
@@ -172,7 +180,13 @@ class ProductService:
                     discount=sku.discount,
                     image=sku.image,
                     active_quantity=sku.active_quantity,
+                    available_quantity=max(0, sku.active_quantity),
                     in_stock=sku.active_quantity > 0,
+                    attributes={char.name: char.value for char in sku.characteristics},
+                    images=[
+                        image | {"ordering": max(0, image["ordering"])}
+                        for image in sku.image_payload()
+                    ],
                     characteristics=[
                         SKUCharacteristicResponse.model_validate(char)
                         for char in sku.characteristics
