@@ -21,7 +21,9 @@ ALLOWED_SORTS = [
     "discount_desc",
 ]
 _SORT_ALIASES = {"new": "date_desc"}
-SORT_ERROR_MESSAGE = "Invalid sort parameter. Allowed: " + ", ".join(ALLOWED_SORTS)
+SORT_ERROR_MESSAGE = "Invalid sort parameter. Allowed: " + ", ".join(
+    [*ALLOWED_SORTS, *_SORT_ALIASES]
+)
 
 
 class InvalidSortError(ValueError):
@@ -46,15 +48,11 @@ class CatalogService:
             items=cards, total_count=total_count, limit=params.limit, offset=params.offset
         )
 
-    async def facets(
-        self, category_id: uuid.UUID | None, attributes: dict[str, str]
-    ) -> FacetsResponse:
-        facets = await self.b2b.facets(category_id, attributes)
-        return FacetsResponse(category_id=category_id, facets=facets)
+    async def facets(self, params: CatalogParams) -> FacetsResponse:
+        facets = await self.b2b.facets(params)
+        return FacetsResponse(category_id=params.category_id, facets=facets)
 
-    async def category_filters(
-        self, category_id: uuid.UUID | None
-    ) -> CategoryFiltersResponse:
+    async def category_filters(self, category_id: uuid.UUID | None) -> CategoryFiltersResponse:
         items = await self.b2b.category_filters(category_id)
         return CategoryFiltersResponse(items=items)
 

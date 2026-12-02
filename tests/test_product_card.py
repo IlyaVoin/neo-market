@@ -185,7 +185,7 @@ class TestProductCardUnhappyPath:
             assert response.json()["code"] == "NOT_FOUND"
 
     @pytest.mark.asyncio
-    async def test_requires_service_key(
+    async def test_public_product_card_does_not_require_service_key(
         self,
         client: AsyncClient,
         session: AsyncSession,
@@ -195,4 +195,5 @@ class TestProductCardUnhappyPath:
 
         response = await client.get(f"/api/v1/catalog/products/{product.id}")
 
-        assert response.status_code == 401
+        assert response.status_code == 200
+        assert response.json()["id"] == str(product.id)

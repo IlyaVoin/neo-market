@@ -1,12 +1,23 @@
 import uuid
 from dataclasses import dataclass, field
 
-from sqlalchemy import distinct, func, select
+from sqlalchemy import distinct, func, or_, select
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.config import settings
-from src.models import SKU, Product, ProductCharacteristic, ProductStatus
+from src.models import (
+    SKU,
+    Category,
+    Order,
+    OrderItem,
+    OrderStatus,
+    Product,
+    ProductCharacteristic,
+    ProductStatus,
+)
 from src.schemas.catalog import (
     CatalogProductCard,
     CategoryFilter,
@@ -19,12 +30,17 @@ class B2BUnavailableError(Exception):
     """B2B каталог недоступен (соответствует 502/503 на стороне B2C)."""
 
 
+class CatalogCategoryNotFoundError(ValueError):
+    pass
+
+
 @dataclass
 class CatalogParams:
     category_id: uuid.UUID | None = None
     price_min: int | None = None
     price_max: int | None = None
-    attributes: dict[str, str] = field(default_factory=dict)
+    seller_id: uuid.UUID | None = None
+    attributes: dict[str, list[str]] = field(default_factory=dict)
     q: str | None = None
     sort: str = "popularity"
     limit: int = 20
@@ -45,12 +61,26 @@ class CatalogB2BClient:
         if settings.catalog_b2b_unavailable:
             raise B2BUnavailableError("B2B catalog is unavailable")
 
+    async def _execute(self, statement):
+        try:
+            return await self.session.execute(statement)
+        except (DBAPIError, SQLAlchemyTimeoutError) as exc:
+            raise B2BUnavailableError("B2B catalog query failed") from exc
+
+    async def _require_category(self, category_id: uuid.UUID | None) -> None:
+        if category_id is None:
+            return
+        stmt = select(Category.id).where(Category.id == category_id)
+        if (await self._execute(stmt)).scalar_one_or_none() is None:
+            raise CatalogCategoryNotFoundError("Category not found")
+
     async def search(
         self, params: CatalogParams, cart_sku_ids: set[uuid.UUID] | None = None
     ) -> tuple[list[CatalogProductCard], int]:
         self._ensure_available()
+        await self._require_category(params.category_id)
         cart_sku_ids = cart_sku_ids or set()
-        filters = self._visibility_filters(params, with_sku=True)
+        filters = self._visibility_filters(params)
 
         count_stmt = (
             select(func.count(distinct(Product.id)))
@@ -58,7 +88,7 @@ class CatalogB2BClient:
             .join(SKU, SKU.product_id == Product.id)
             .where(*filters)
         )
-        total_count = (await self.session.execute(count_stmt)).scalar_one()
+        total_count = (await self._execute(count_stmt)).scalar_one()
 
         stmt = (
             select(Product, func.min(SKU.price).label("min_price"))
@@ -69,18 +99,15 @@ class CatalogB2BClient:
         )
         stmt = self._apply_sort(stmt, params.sort)
         stmt = stmt.limit(params.limit).offset(params.offset)
-        rows = (await self.session.execute(stmt)).all()
+        rows = (await self._execute(stmt)).all()
 
         cards = [self._build_card(product, min_price, cart_sku_ids) for product, min_price in rows]
         return cards, total_count
 
-    async def facets(
-        self, category_id: uuid.UUID | None, attributes: dict[str, str]
-    ) -> list[Facet]:
+    async def facets(self, params: CatalogParams) -> list[Facet]:
         self._ensure_available()
-        base = self._visibility_filters(
-            CatalogParams(category_id=category_id), with_sku=True
-        )
+        await self._require_category(params.category_id)
+        base = self._visibility_filters(params, include_attributes=False)
 
         name_stmt = (
             select(ProductCharacteristic.name)
@@ -90,13 +117,13 @@ class CatalogB2BClient:
             .where(*base)
             .distinct()
         )
-        names = [row[0] for row in (await self.session.execute(name_stmt)).all()]
+        names = [row[0] for row in (await self._execute(name_stmt)).all()]
 
         facets: list[Facet] = []
         for name in names:
             filters = list(base)
             filters.append(ProductCharacteristic.name == name)
-            filters.extend(self._attribute_filters(attributes, skip=name))
+            filters.extend(self._attribute_filters(params.attributes, skip=name))
             stmt = (
                 select(ProductCharacteristic.value, func.count(distinct(Product.id)))
                 .select_from(Product)
@@ -106,7 +133,7 @@ class CatalogB2BClient:
                 .group_by(ProductCharacteristic.value)
                 .order_by(func.count(distinct(Product.id)).desc())
             )
-            rows = (await self.session.execute(stmt)).all()
+            rows = (await self._execute(stmt)).all()
             facets.append(
                 Facet(
                     name=name,
@@ -115,13 +142,10 @@ class CatalogB2BClient:
             )
         return facets
 
-    async def category_filters(
-        self, category_id: uuid.UUID | None
-    ) -> list[CategoryFilter]:
+    async def category_filters(self, category_id: uuid.UUID | None) -> list[CategoryFilter]:
         self._ensure_available()
-        base = self._visibility_filters(
-            CatalogParams(category_id=category_id), with_sku=True
-        )
+        await self._require_category(category_id)
+        base = self._visibility_filters(CatalogParams(category_id=category_id))
 
         stmt = (
             select(ProductCharacteristic.name, ProductCharacteristic.value)
@@ -131,7 +155,7 @@ class CatalogB2BClient:
             .where(*base)
             .distinct()
         )
-        rows = (await self.session.execute(stmt)).all()
+        rows = (await self._execute(stmt)).all()
 
         grouped: dict[str, set[str]] = {}
         for name, value in rows:
@@ -148,7 +172,7 @@ class CatalogB2BClient:
             .join(SKU, SKU.product_id == Product.id)
             .where(*base)
         )
-        min_price, max_price = (await self.session.execute(price_stmt)).one()
+        min_price, max_price = (await self._execute(price_stmt)).one()
         if min_price is not None and max_price is not None:
             filters.append(
                 CategoryFilter(
@@ -160,38 +184,40 @@ class CatalogB2BClient:
     # --- helpers ---
 
     @staticmethod
-    def _attribute_filters(attributes: dict[str, str], skip: str | None = None) -> list:
-        clauses = []
-        for name, value in attributes.items():
-            if name == skip:
-                continue
-            clauses.append(
-                select(ProductCharacteristic.id)
-                .where(
-                    ProductCharacteristic.product_id == Product.id,
-                    ProductCharacteristic.name == name,
-                    ProductCharacteristic.value == value,
-                )
-                .exists()
+    def _attribute_filters(attributes: dict[str, list[str]], skip: str | None = None) -> list:
+        return [
+            Product.characteristics.any(
+                (ProductCharacteristic.name == name) & ProductCharacteristic.value.in_(values)
             )
-        return clauses
+            for name, values in attributes.items()
+            if name != skip
+        ]
 
-    def _visibility_filters(self, params: CatalogParams, with_sku: bool) -> list:
+    def _visibility_filters(
+        self, params: CatalogParams, *, include_attributes: bool = True
+    ) -> list:
         filters = [
             Product.status == ProductStatus.MODERATED,
             Product.deleted.is_(False),
+            SKU.active_quantity > 0,
         ]
-        if with_sku:
-            filters.append(SKU.active_quantity > 0)
-            if params.price_min is not None:
-                filters.append(SKU.price >= params.price_min)
-            if params.price_max is not None:
-                filters.append(SKU.price <= params.price_max)
+        if params.price_min is not None:
+            filters.append(SKU.price >= params.price_min)
+        if params.price_max is not None:
+            filters.append(SKU.price <= params.price_max)
         if params.category_id is not None:
             filters.append(Product.category_id == params.category_id)
+        if params.seller_id is not None:
+            filters.append(Product.seller_id == params.seller_id)
         if params.q:
-            filters.append(Product.title.ilike(f"%{params.q}%"))
-        filters.extend(self._attribute_filters(params.attributes))
+            filters.append(
+                or_(
+                    Product.title.icontains(params.q, autoescape=True),
+                    Product.description.icontains(params.q, autoescape=True),
+                )
+            )
+        if include_attributes:
+            filters.extend(self._attribute_filters(params.attributes))
         return filters
 
     @staticmethod
@@ -202,7 +228,16 @@ class CatalogB2BClient:
             return stmt.order_by(func.min(SKU.price).desc(), Product.id.asc())
         if sort == "discount_desc":
             return stmt.order_by(func.max(SKU.discount).desc(), Product.id.asc())
-        # rating, popularity, date_desc, new -> по дате (нет отдельных полей рейтинга/популярности)
+        if sort == "popularity":
+            ordered_quantity = (
+                select(func.coalesce(func.sum(OrderItem.quantity), 0))
+                .join(Order, Order.id == OrderItem.order_id)
+                .where(OrderItem.product_id == Product.id, Order.status != OrderStatus.CANCELLED)
+                .correlate(Product)
+                .scalar_subquery()
+            )
+            stmt = stmt.order_by(ordered_quantity.desc())
+        # Rating data is currently unavailable.
         return stmt.order_by(Product.created_at.desc(), Product.id.asc())
 
     @staticmethod
@@ -210,7 +245,10 @@ class CatalogB2BClient:
         product: Product, min_price: int | None, cart_sku_ids: set[uuid.UUID]
     ) -> CatalogProductCard:
         in_stock = any(sku.active_quantity > 0 for sku in product.skus)
-        images = [image.url for image in product.images]
+        images = [
+            {"id": image.id, "url": image.url, "ordering": image.ordering}
+            for image in product.images
+        ]
         price = min_price or 0
         return CatalogProductCard(
             id=product.id,
@@ -218,7 +256,7 @@ class CatalogB2BClient:
             name=product.title,
             price=price,
             min_price=price,
-            image=images[0] if images else None,
+            image=images[0]["url"] if images else None,
             images=images,
             in_stock=in_stock,
             has_stock=in_stock,
