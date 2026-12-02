@@ -219,14 +219,14 @@ Checkout берёт позиции из корзины покупателя. В 
 | POST | `/moderation/events` | `X-Service-Key` (`mod_to_b2b_key`) | Приём события по OpenAPI → 204, ошибки входных данных → 400 |
 | POST | `/queue/claim` | JWT модератора | Взять тикет в работу |
 | POST | `/tickets/{ticket_id}/approve` | JWT модератора | Одобрить тикет (MOD-3) |
-| POST | `/products/{product_id}/decline` | JWT модератора | Блокировка: soft/hard по `hard_block` причины (MOD-4/MOD-5) |
+| POST | `/tickets/{ticket_id}/block` | JWT модератора | Блокировка тикета по причинам из справочника (MOD-4/MOD-5) |
 | POST | `/b2b/events` | `X-Service-Key` (`b2b_to_mod_key`) | События B2B → Moderation по OpenAPI |
 | POST | `/events/product` | `X-Service-Key` (`b2b_to_mod_key`) | События B2B → Moderation по каноничному маршруту |
 
 Опубликованный маршрут `/moderation/events` требует для блокировки ID причины из справочника, а для каждого замечания — строковый комментарий. После `HARD_BLOCKED` штатные решения сохраняют статус и замечания. При применении блокировки B2B отправляет `PRODUCT_BLOCKED` в `POST /api/v1/b2b/events` сервиса B2C через outbox.
 
 Одобрение тикета принимает необязательное поле `comment` и возвращает `TicketResponse` со статусом `APPROVED`. Товар получает `MODERATED` после доставки события в `POST /api/v1/moderation/events` B2B. Правка продавца во время проверки делает прежнюю версию недоступной для одобрения, а событие `PRODUCT_EDITED` возвращает тикет в очередь.
-**decline — тело:** `{blocking_reason_id, moderator_comment?, field_reports?}`. **Ответ:** `{product_id, status:"BLOCKED"|"HARD_BLOCKED"}`.
+Блокировка тикета принимает `blocking_reason_ids`, необязательные `comment` и `field_reports` с полями `field_path`, `message` и `severity`. Ответ содержит `TicketResponse`. При наличии жёсткой причины она становится основной в сообщении B2B. Все выбранные причины и замечания сохраняются в тикете. Статус товара меняется после доставки `BLOCKED` в `POST /api/v1/moderation/events`.
 
 **Порядок предусловий decline:** 404 (нет карточки) → 409 (`HARD_BLOCKED`) → 409 (не `IN_REVIEW`) → 403 (чужой модератор) → 400 (причина не найдена).
 **Эффект:** карточка → `HARD_BLOCKED`/`BLOCKED`; событие `BLOCKED` (`hard_block`, `blocking_reason`, `field_reports`) в outbox→B2B; `Product.status` → `HARD_BLOCKED`/`BLOCKED`.

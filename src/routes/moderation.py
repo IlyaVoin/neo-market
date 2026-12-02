@@ -10,6 +10,7 @@ from src.database import get_session
 from src.schemas.errors import Error
 from src.schemas.moderation import (
     ApproveRequest,
+    BlockDecisionRequest,
     DeclineRequest,
     IncomingB2BEvent,
     IncomingProductEvent,
@@ -246,6 +247,39 @@ async def approve_product(
         raise _approval_error(exc) from exc
 
     return {"product_id": str(card.product_id), "status": card.status.value}
+
+
+@router.post(
+    "/tickets/{ticket_id}/block",
+    response_model=TicketResponse,
+    responses={
+        400: {"model": Error, "description": "Blocking reason not found or invalid request"},
+        403: {"model": Error, "description": "Not assigned to you"},
+        404: {"model": Error, "description": "Ticket not found"},
+        409: {"model": Error, "description": "Cannot block this ticket"},
+    },
+)
+async def block_ticket(
+    ticket_id: uuid.UUID,
+    payload: BlockDecisionRequest,
+    session: AsyncSession = Depends(get_session),
+    moderator_id: uuid.UUID = Depends(_get_moderator_id),
+) -> TicketResponse:
+    service = ModerationApprovalService(session)
+    try:
+        card = await service.block_ticket(ticket_id, moderator_id, payload)
+        ticket = await service.ticket_response(card)
+        await session.commit()
+        return ticket
+    except BlockingReasonNotFoundError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_REQUEST", "message": str(exc)},
+        ) from exc
+    except (ModerationCardNotFoundError, NotAssignedError, ApproveConflictError) as exc:
+        await session.rollback()
+        raise _approval_error(exc) from exc
 
 
 @router.post(

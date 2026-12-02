@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -16,6 +17,7 @@ from src.models import (
 from src.models.enums import ModerationStatus
 from src.models.moderation import ProcessedEvent
 from src.schemas.moderation import (
+    BlockDecisionRequest,
     DeclineRequest,
     IncomingB2BEvent,
     IncomingProductEvent,
@@ -50,6 +52,16 @@ class CardNotFoundError(Exception):
 
 
 CLAIM_TTL = timedelta(minutes=30)
+
+
+async def is_product_hard_blocked(session: AsyncSession, product: Product) -> bool:
+    if product.status == ProductStatus.HARD_BLOCKED:
+        return True
+    stmt = select(ProductModeration.id).where(
+        ProductModeration.product_id == product.id,
+        ProductModeration.status == ModerationStatus.HARD_BLOCKED,
+    )
+    return await session.scalar(stmt) is not None
 
 
 class ModerationApprovalService:
@@ -168,19 +180,22 @@ class ModerationApprovalService:
         moderator_id: uuid.UUID,
         comment: str | None,
     ) -> ProductModeration:
+        product_id = await self._product_id_for_ticket(ticket_id)
+        return await self.approve_product(product_id, moderator_id, comment)
+
+    async def _product_id_for_ticket(self, ticket_id: uuid.UUID) -> uuid.UUID:
         product_id = await self.session.scalar(
             select(ProductModeration.product_id).where(ProductModeration.id == ticket_id)
         )
         if product_id is None:
             raise ModerationCardNotFoundError("Ticket not found")
-        return await self.approve_product(product_id, moderator_id, comment)
+        return product_id
 
-    async def approve_product(
+    async def _require_assigned_review(
         self,
         product_id: uuid.UUID,
         moderator_id: uuid.UUID,
-        comment: str | None = None,
-    ) -> ProductModeration:
+    ) -> tuple[Product, ProductModeration]:
         product = await self._lock_product(product_id)
         card = await self._get_card(product_id, lock=True)
         if card is None or product is None or product.deleted:
@@ -199,39 +214,32 @@ class ModerationApprovalService:
             raise ApproveConflictError("Ticket claim expired")
         if card.product_revision != product.moderation_revision:
             raise ApproveConflictError("Product changed during review")
+        return product, card
+
+    async def approve_product(
+        self,
+        product_id: uuid.UUID,
+        moderator_id: uuid.UUID,
+        comment: str | None = None,
+    ) -> ProductModeration:
+        product, card = await self._require_assigned_review(product_id, moderator_id)
         if await self._product_sku_count(product_id) == 0:
             raise ApproveConflictError("Product has no SKUs, cannot approve")
 
         decided_at = datetime.now(UTC)
         event_key = uuid.uuid4()
-        claim = (
-            update(ProductModeration)
-            .where(
-                ProductModeration.id == card.id,
-                ProductModeration.status == ModerationStatus.IN_REVIEW,
-                ProductModeration.moderator_id == moderator_id,
-                ProductModeration.product_revision == product.moderation_revision,
-                select(Product.id)
-                .where(
-                    Product.id == product_id,
-                    Product.moderation_revision == product.moderation_revision,
-                )
-                .exists(),
-            )
-            .values(
-                status=ModerationStatus.MODERATED,
-                date_moderation=decided_at,
-                moderator_comment=comment,
-                blocking_reason_id=None,
-                field_reports=[],
-                event_idempotency_key=event_key,
-            )
-            .returning(ProductModeration)
-            .execution_options(populate_existing=True)
+        card = await self._write_decision(
+            product,
+            card,
+            moderator_id,
+            status=ModerationStatus.MODERATED,
+            date_moderation=decided_at,
+            moderator_comment=comment,
+            blocking_reason_id=None,
+            blocking_reason_ids=[],
+            field_reports=[],
+            event_idempotency_key=event_key,
         )
-        card = await self.session.scalar(claim)
-        if card is None:
-            raise ApproveConflictError("Product changed during review")
 
         await self.event_publisher.publish_moderated_to_b2b(
             product_id,
@@ -243,10 +251,21 @@ class ModerationApprovalService:
         await self.session.flush()
         return card
 
-    async def _get_reason(self, reason_id: uuid.UUID) -> ProductBlockingReason | None:
-        stmt = select(ProductBlockingReason).where(ProductBlockingReason.id == reason_id)
-        result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
+    async def block_ticket(
+        self,
+        ticket_id: uuid.UUID,
+        moderator_id: uuid.UUID,
+        request: BlockDecisionRequest,
+    ) -> ProductModeration:
+        product_id = await self._product_id_for_ticket(ticket_id)
+        reports = [report.model_dump(mode="json") for report in request.field_reports]
+        return await self._block_product(
+            product_id,
+            moderator_id,
+            request.blocking_reason_ids,
+            request.comment,
+            reports,
+        )
 
     async def decline_product(
         self,
@@ -254,55 +273,115 @@ class ModerationApprovalService:
         moderator_id: uuid.UUID,
         request: DeclineRequest,
     ) -> ProductModeration:
-        product = await self._lock_product(product_id)
-        card = await self._get_card(product_id, lock=True)
-        if card is None:
-            raise ModerationCardNotFoundError("Product not found in moderation queue")
+        return await self._block_product(
+            product_id,
+            moderator_id,
+            [request.blocking_reason_id],
+            request.moderator_comment,
+            [report.model_dump(mode="json") for report in request.field_reports],
+        )
 
-        if card.status == ModerationStatus.HARD_BLOCKED:
-            raise ApproveConflictError("Product is permanently blocked")
-        if card.status != ModerationStatus.IN_REVIEW:
-            raise ApproveConflictError("Product is not in review status")
-        if card.moderator_id != moderator_id:
-            raise NotAssignedError("This moderation card is not assigned to you")
+    @staticmethod
+    def _reports_for_b2b(card: ProductModeration, reports: list[dict]) -> list[dict]:
+        snapshot_skus = (card.json_after or {}).get("skus", [])
+        mapped = []
+        for report in reports:
+            if "field_path" not in report:
+                mapped.append(report | {"comment": report.get("comment") or ""})
+                continue
 
-        reason = await self._get_reason(request.blocking_reason_id)
-        if reason is None:
+            path = report["field_path"]
+            sku_id = None
+            match = re.match(r"(?:\$\.)?skus\[([0-9]{1,9})\]", path)
+            if match and isinstance(snapshot_skus, list) and int(match[1]) < len(snapshot_skus):
+                snapshot = snapshot_skus[int(match[1])]
+                if isinstance(snapshot, dict):
+                    try:
+                        sku_id = str(uuid.UUID(str(snapshot.get("id"))))
+                    except ValueError:
+                        pass
+            mapped.append({"field_name": path, "sku_id": sku_id, "comment": report["message"]})
+        return mapped
+
+    async def _block_product(
+        self,
+        product_id: uuid.UUID,
+        moderator_id: uuid.UUID,
+        reason_ids: list[uuid.UUID],
+        comment: str | None,
+        reports: list[dict],
+    ) -> ProductModeration:
+        product, card = await self._require_assigned_review(product_id, moderator_id)
+        unique_ids = list(dict.fromkeys(reason_ids))
+        stmt = select(ProductBlockingReason).where(ProductBlockingReason.id.in_(unique_ids))
+        reasons = {reason.id: reason for reason in await self.session.scalars(stmt)}
+        if len(reasons) != len(unique_ids):
             raise BlockingReasonNotFoundError("Blocking reason not found")
 
-        hard_block = reason.hard_block
-        card.status = ModerationStatus.HARD_BLOCKED if hard_block else ModerationStatus.BLOCKED
-        card.date_moderation = datetime.now(UTC)
-        card.moderator_comment = request.moderator_comment
-        card.blocking_reason_id = reason.id
-        card.field_reports = [fr.model_dump(mode="json") for fr in request.field_reports]
-
-        if card.event_idempotency_key is None:
-            card.event_idempotency_key = uuid.uuid4()
-        await self.session.flush()
+        ordered_reasons = [reasons[reason_id] for reason_id in unique_ids]
+        primary_reason = next(
+            (reason for reason in ordered_reasons if reason.hard_block),
+            ordered_reasons[0],
+        )
+        hard_block = primary_reason.hard_block
+        decided_at = datetime.now(UTC)
+        event_key = uuid.uuid4()
+        b2b_reports = self._reports_for_b2b(card, reports)
+        card = await self._write_decision(
+            product,
+            card,
+            moderator_id,
+            status=ModerationStatus.HARD_BLOCKED if hard_block else ModerationStatus.BLOCKED,
+            date_moderation=decided_at,
+            moderator_comment=comment,
+            blocking_reason_id=primary_reason.id,
+            blocking_reason_ids=[str(reason_id) for reason_id in unique_ids],
+            field_reports=reports,
+            event_idempotency_key=event_key,
+        )
 
         await self.event_publisher.publish_blocked_to_b2b(
             product_id=product_id,
-            idempotency_key=card.event_idempotency_key,
+            idempotency_key=event_key,
+            moderator_id=moderator_id,
+            reason_id=primary_reason.id,
             hard_block=hard_block,
-            blocking_reason={
-                "id": str(reason.id),
-                "title": reason.title,
-                "comment": request.moderator_comment,
-            },
-            field_reports=card.field_reports,
+            comment=comment,
+            field_reports=b2b_reports,
+            decided_at=decided_at,
         )
-
-        # B2B в этом монорепо — тот же процесс: применяем эффект события.
-        if product is not None:
-            product.status = ProductStatus.HARD_BLOCKED if hard_block else ProductStatus.BLOCKED
-            product.blocking_reason_id = reason.id
-            product.blocking_reason_title = reason.title
-            product.moderator_comment = request.moderator_comment
-            product.field_reports = card.field_reports
-
         await self.session.flush()
         return card
+
+    async def _write_decision(
+        self,
+        product: Product,
+        card: ProductModeration,
+        moderator_id: uuid.UUID,
+        **values,
+    ) -> ProductModeration:
+        stmt = (
+            update(ProductModeration)
+            .where(
+                ProductModeration.id == card.id,
+                ProductModeration.status == ModerationStatus.IN_REVIEW,
+                ProductModeration.moderator_id == moderator_id,
+                ProductModeration.product_revision == product.moderation_revision,
+                select(Product.id)
+                .where(
+                    Product.id == product.id,
+                    Product.moderation_revision == product.moderation_revision,
+                )
+                .exists(),
+            )
+            .values(**values)
+            .returning(ProductModeration)
+            .execution_options(populate_existing=True)
+        )
+        decided = await self.session.scalar(stmt)
+        if decided is None:
+            raise ApproveConflictError("Product changed during review")
+        return decided
 
     async def receive_published_product_event(self, event: IncomingB2BEvent) -> None:
         dialect = self.session.get_bind().dialect.name

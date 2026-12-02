@@ -11,6 +11,7 @@ from src.models import SKU, OutboxEvent, Product
 B2B_EVENT_PATH = "/api/v1/b2b/events"
 B2B_MODERATION_EVENT_PATH = "/api/v1/moderation/events"
 PRODUCT_APPROVED_EVENT = "moderation.moderated"
+MODERATION_BLOCKED_EVENT = "moderation.blocked"
 SKU_OUT_OF_STOCK_EVENT = "sku.out_of_stock"
 PRODUCT_BLOCKED_EVENT = "product.product_blocked"
 
@@ -122,33 +123,32 @@ class EventPublisher:
         self,
         product_id: uuid.UUID,
         idempotency_key: uuid.UUID,
+        moderator_id: uuid.UUID,
+        reason_id: uuid.UUID,
         hard_block: bool,
-        blocking_reason: dict,
-        field_reports: list[dict] | None = None,
+        comment: str | None,
+        field_reports: list[dict],
+        decided_at: datetime,
     ) -> None:
-        """Событие BLOCKED от Moderation в B2B (MOD-4/MOD-5).
-
-        hard_block=true → B2B переводит товар в HARD_BLOCKED (терминал) + каскад.
-        Идемпотентность: стабильный idempotency_key; приём дедуплицирует.
-        """
-        payload = {
-            "idempotency_key": str(idempotency_key),
-            "product_id": str(product_id),
-            "status": "BLOCKED",
-            "hard_block": hard_block,
-            "blocking_reason": blocking_reason,
-            "field_reports": field_reports or [],
-            "date": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        }
-
-        event = OutboxEvent(
-            event_type="moderation.blocked",
-            aggregate_id=product_id,
-            payload=payload,
-            service_key=settings.mod_to_b2b_key,
-            target_url=f"{settings.b2b_service_url}/api/v1/events/moderation",
+        self.session.add(
+            OutboxEvent(
+                event_type=MODERATION_BLOCKED_EVENT,
+                aggregate_id=product_id,
+                payload={
+                    "idempotency_key": str(idempotency_key),
+                    "product_id": str(product_id),
+                    "event_type": "BLOCKED",
+                    "moderator_id": str(moderator_id),
+                    "moderator_comment": comment,
+                    "blocking_reason_id": str(reason_id),
+                    "hard_block": hard_block,
+                    "field_reports": field_reports,
+                    "occurred_at": decided_at.isoformat(),
+                },
+                service_key=settings.mod_to_b2b_key,
+                target_url=f"{settings.b2b_service_url.rstrip('/')}{B2B_MODERATION_EVENT_PATH}",
+            )
         )
-        self.session.add(event)
 
     async def publish_product_blocked(
         self,
