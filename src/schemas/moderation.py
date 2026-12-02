@@ -94,3 +94,57 @@ class IncomingProductEvent(BaseModel):
     seller_id: uuid.UUID
     event: Literal["CREATED", "EDITED", "DELETED"]
     date: datetime | None = None
+
+
+class TicketApproveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comment: Annotated[str, Field(max_length=2000)] | None = None
+
+
+class QueueClaimRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    queue_priority: Annotated[int, Field(ge=1, le=4)] | None = None
+    category_ids: list[uuid.UUID] | None = None
+
+
+class TicketResponse(BaseModel):
+    id: uuid.UUID
+    product_id: uuid.UUID
+    seller_id: uuid.UUID
+    category_id: uuid.UUID | None
+    kind: Literal["CREATE", "EDIT"]
+    status: Literal["PENDING", "IN_REVIEW", "APPROVED", "BLOCKED", "HARD_BLOCKED"]
+    queue_priority: Annotated[int, Field(ge=1, le=4)]
+    assigned_moderator_id: uuid.UUID | None
+    claimed_at: datetime | None
+    claim_expires_at: datetime | None
+    decision_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProductEventPayload(BaseModel):
+    product_id: uuid.UUID
+    seller_id: uuid.UUID | None = None
+    category_id: uuid.UUID | None = None
+    queue_priority: Annotated[int, Field(ge=1, le=4)] | None = None
+    json_before: dict | None = None
+    json_after: dict | None = None
+
+
+class IncomingB2BEvent(BaseModel):
+    event_type: Literal["PRODUCT_CREATED", "PRODUCT_EDITED", "PRODUCT_DELETED"]
+    idempotency_key: uuid.UUID
+    occurred_at: datetime
+    payload: ProductEventPayload
+
+    @model_validator(mode="after")
+    def validate_snapshot(self) -> Self:
+        if self.event_type != "PRODUCT_DELETED":
+            if self.payload.seller_id is None or self.payload.json_after is None:
+                raise ValueError("seller_id and json_after are required for product changes")
+            if self.event_type == "PRODUCT_EDITED" and self.payload.json_before is None:
+                raise ValueError("json_before is required for PRODUCT_EDITED")
+        return self

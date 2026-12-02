@@ -1,5 +1,6 @@
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -17,6 +18,7 @@ class ModerationDecision:
     product_id: uuid.UUID
     event_type: str  # "MODERATED" | "BLOCKED"
     hard_block: bool = False
+    occurred_at: datetime | None = None
     blocking_reason_id: uuid.UUID | None = None
     blocking_reason_title: str | None = None
     blocking_reason_comment: str | None = None
@@ -54,7 +56,8 @@ class ModerationService:
         product = await self._lock_product(decision.product_id)
         if product.status != ProductStatus.HARD_BLOCKED:
             if decision.event_type == "MODERATED":
-                self._apply_moderated(product)
+                if not self._is_stale_approval(product, decision):
+                    self._apply_moderated(product)
             else:
                 await self._apply_blocked(product, decision)
 
@@ -70,6 +73,18 @@ class ModerationService:
             product_id=product.id,
             status=product.status.value,
         )
+
+    @staticmethod
+    def _is_stale_approval(product: Product, decision: ModerationDecision) -> bool:
+        changed_at = product.moderation_changed_at
+        occurred_at = decision.occurred_at
+        if changed_at is None or occurred_at is None:
+            return False
+        if changed_at.tzinfo is None:
+            changed_at = changed_at.replace(tzinfo=UTC)
+        if occurred_at.tzinfo is None:
+            occurred_at = occurred_at.replace(tzinfo=UTC)
+        return occurred_at < changed_at
 
     def _apply_moderated(self, product: Product) -> None:
         product.status = ProductStatus.MODERATED

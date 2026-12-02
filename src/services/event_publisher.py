@@ -9,6 +9,8 @@ from src.config import settings
 from src.models import SKU, OutboxEvent, Product
 
 B2B_EVENT_PATH = "/api/v1/b2b/events"
+B2B_MODERATION_EVENT_PATH = "/api/v1/moderation/events"
+PRODUCT_APPROVED_EVENT = "moderation.moderated"
 SKU_OUT_OF_STOCK_EVENT = "sku.out_of_stock"
 PRODUCT_BLOCKED_EVENT = "product.product_blocked"
 
@@ -34,6 +36,7 @@ class EventPublisher:
             "description": product.description,
             "category_id": str(product.category_id),
             "slug": product.slug,
+            "moderation_revision": product.moderation_revision,
             "images": [{"url": image.url, "ordering": image.ordering} for image in product.images],
             "characteristics": [
                 {"name": char.name, "value": char.value} for char in product.characteristics
@@ -61,6 +64,11 @@ class EventPublisher:
         *,
         before: dict | None = None,
     ) -> None:
+        occurred_at = datetime.now(UTC)
+        if event_type == "EDITED":
+            product.moderation_revision += 1
+            product.moderation_changed_at = occurred_at
+            await self.session.flush()
         payload = {
             "product_id": str(product.id),
             "seller_id": str(product.seller_id),
@@ -77,7 +85,7 @@ class EventPublisher:
                 payload={
                     "event_type": f"PRODUCT_{event_type}",
                     "idempotency_key": str(uuid.uuid4()),
-                    "occurred_at": datetime.now(UTC).isoformat(),
+                    "occurred_at": occurred_at.isoformat(),
                     "payload": payload,
                 },
                 service_key=settings.b2b_to_mod_key,
@@ -89,23 +97,26 @@ class EventPublisher:
         self,
         product_id: uuid.UUID,
         idempotency_key: uuid.UUID,
+        moderator_id: uuid.UUID,
+        comment: str | None,
+        decided_at: datetime,
     ) -> None:
-        """Событие MODERATED от Moderation в B2B (approve)."""
-        payload = {
-            "idempotency_key": str(idempotency_key),
-            "product_id": str(product_id),
-            "status": "MODERATED",
-            "date": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        }
-
-        event = OutboxEvent(
-            event_type="moderation.moderated",
-            aggregate_id=product_id,
-            payload=payload,
-            service_key=settings.mod_to_b2b_key,
-            target_url=f"{settings.b2b_service_url}/api/v1/events/moderation",
+        self.session.add(
+            OutboxEvent(
+                event_type=PRODUCT_APPROVED_EVENT,
+                aggregate_id=product_id,
+                payload={
+                    "idempotency_key": str(idempotency_key),
+                    "product_id": str(product_id),
+                    "event_type": "MODERATED",
+                    "moderator_id": str(moderator_id),
+                    "moderator_comment": comment,
+                    "occurred_at": decided_at.isoformat(),
+                },
+                service_key=settings.mod_to_b2b_key,
+                target_url=f"{settings.b2b_service_url.rstrip('/')}{B2B_MODERATION_EVENT_PATH}",
+            )
         )
-        self.session.add(event)
 
     async def publish_blocked_to_b2b(
         self,
