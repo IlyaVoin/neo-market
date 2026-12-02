@@ -4,6 +4,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.schemas.sku import SKUCharacteristicResponse, SKUPublicResponse, SKUResponse
+
 
 class Error(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -85,9 +87,9 @@ class ProductResponse(BaseModel):
 class BlockingReason(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
-    id: uuid.UUID | None = None
+    id: uuid.UUID
     title: str
-    comment: str | None = None
+    comment: str
 
 
 class FieldReport(BaseModel):
@@ -95,35 +97,10 @@ class FieldReport(BaseModel):
 
     field_name: str
     sku_id: uuid.UUID | None = None
-    comment: str | None = None
+    comment: str
 
 
-class SKUCharacteristicResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
-
-    id: uuid.UUID
-    name: str
-    value: str
-
-
-class SKUDetailResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
-
-    id: uuid.UUID
-    product_id: uuid.UUID
-    name: str
-    price: int
-    cost_price: int | None = None
-    discount: int
-    image: str
-    active_quantity: int
-    reserved_quantity: int | None = None
-    characteristics: list[SKUCharacteristicResponse]
-    created_at: datetime
-    updated_at: datetime
-
-
-class ProductDetailResponse(BaseModel):
+class ProductPublicResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
     id: uuid.UUID
@@ -133,20 +110,24 @@ class ProductDetailResponse(BaseModel):
     slug: str | None
     description: str
     status: str
-    deleted: bool
-    blocking_reason_id: uuid.UUID | None
-    moderator_comment: str | None
-    blocked: bool
-    blocking_reason: BlockingReason | None = None
-    field_reports: list[FieldReport] = []
     images: list[ProductImageResponse]
     characteristics: list[ProductCharacteristicResponse]
-    skus: list[SKUDetailResponse] = []
+    skus: list[SKUPublicResponse]
     created_at: datetime
     updated_at: datetime
 
 
-class SKUPublicResponse(BaseModel):
+class ProductDetailResponse(ProductPublicResponse):
+    deleted: bool
+    blocking_reason_id: uuid.UUID | None
+    moderator_comment: str | None
+    blocked: bool
+    blocking_reason: BlockingReason | None
+    field_reports: list[FieldReport]
+    skus: list[SKUResponse]
+
+
+class SKUListResponse(BaseModel):
     """Витринный SKU — без cost_price и reserved_quantity (B2C catalog mode)."""
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
@@ -176,7 +157,7 @@ class ProductPublicShortResponse(BaseModel):
     status: str
     images: list[ProductImageResponse]
     characteristics: list[ProductCharacteristicResponse]
-    skus: list[SKUPublicResponse] = []
+    skus: list[SKUListResponse] = []
     created_at: datetime
     updated_at: datetime
 

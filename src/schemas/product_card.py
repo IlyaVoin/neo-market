@@ -5,8 +5,8 @@ from pydantic import BaseModel, ConfigDict
 from src.schemas.product import (
     ProductCharacteristicResponse,
     ProductImageResponse,
-    SKUCharacteristicResponse,
 )
+from src.schemas.sku import SKUCharacteristicResponse
 
 
 class ProductCardSku(BaseModel):

@@ -4,7 +4,15 @@ from sqlalchemy import distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.models import SKU, Category, Product, ProductCharacteristic, ProductImage, ProductStatus
+from src.models import (
+    SKU,
+    Category,
+    Product,
+    ProductBlockingReason,
+    ProductCharacteristic,
+    ProductImage,
+    ProductStatus,
+)
 from src.schemas.product import (
     BlockingReason,
     FieldReport,
@@ -13,13 +21,13 @@ from src.schemas.product import (
     ProductDetailResponse,
     ProductImageResponse,
     ProductPublicPaginatedResponse,
+    ProductPublicResponse,
     ProductPublicShortResponse,
     ProductResponse,
-    SKUCharacteristicResponse,
-    SKUDetailResponse,
-    SKUPublicResponse,
+    SKUListResponse,
 )
 from src.schemas.product_card import ProductCardResponse, ProductCardSku
+from src.schemas.sku import SKUCharacteristicResponse, SKUPublicResponse, SKUResponse
 from src.services.event_publisher import EventPublisher
 
 
@@ -96,8 +104,9 @@ class ProductService:
         self,
         product_id: uuid.UUID,
         seller_id: uuid.UUID | None = None,
-        service_key: str | None = None,
-    ) -> ProductDetailResponse:
+        *,
+        service_mode: bool = False,
+    ) -> ProductDetailResponse | ProductPublicResponse:
         stmt = (
             select(Product)
             .options(
@@ -113,10 +122,12 @@ class ProductService:
         if product is None:
             raise ValueError("Product not found")
 
-        if service_key is None and seller_id is not None and product.seller_id != seller_id:
+        if not service_mode and product.seller_id != seller_id:
             raise ValueError("Product not found")
 
-        return self._to_detail_response(product, service_key=service_key)
+        if service_mode:
+            return self._to_public_detail(product)
+        return await self._to_detail_response(product)
 
     async def get_product_card(
         self,
@@ -212,7 +223,7 @@ class ProductService:
         )
         result = await self.session.execute(stmt)
         product = result.scalar_one()
-        return self._to_detail_response(product)
+        return await self._to_detail_response(product)
 
     async def delete_product(self, product_id: uuid.UUID, seller_id: uuid.UUID) -> None:
         stmt = select(Product).where(Product.id == product_id).with_for_update()
@@ -323,8 +334,8 @@ class ProductService:
             offset=offset,
         )
 
-    def _to_public_sku(self, sku: SKU) -> SKUPublicResponse:
-        return SKUPublicResponse(
+    def _to_public_sku(self, sku: SKU) -> SKUListResponse:
+        return SKUListResponse(
             id=sku.id,
             product_id=sku.product_id,
             name=sku.name,
@@ -344,66 +355,8 @@ class ProductService:
             updated_at=sku.updated_at,
         )
 
-    def _to_detail_response(
-        self, product: Product, service_key: str | None = None
-    ) -> ProductDetailResponse:
-        from src.models.enums import ProductStatus
-
-        blocked = product.status in (ProductStatus.BLOCKED, ProductStatus.HARD_BLOCKED)
-
-        if blocked:
-            blocking_reason = BlockingReason(
-                id=product.blocking_reason_id,
-                title=product.blocking_reason_title
-                or product.moderator_comment
-                or product.status.value,
-                comment=product.moderator_comment,
-            )
-        else:
-            blocking_reason = None
-
-        field_reports = [
-            FieldReport(
-                field_name=report.get("field_name", ""),
-                sku_id=uuid.UUID(report["sku_id"]) if report.get("sku_id") else None,
-                comment=report.get("comment"),
-            )
-            for report in (product.field_reports or [])
-        ]
-
-        skus: list[SKUDetailResponse] = []
-        for sku in product.skus:
-            if service_key is not None:
-                cost_price = None
-                reserved_quantity = None
-            else:
-                cost_price = sku.cost_price
-                reserved_quantity = sku.reserved_quantity
-            skus.append(
-                SKUDetailResponse(
-                    id=sku.id,
-                    product_id=sku.product_id,
-                    name=sku.name,
-                    price=sku.price,
-                    cost_price=cost_price,
-                    discount=sku.discount,
-                    image=sku.image,
-                    active_quantity=sku.active_quantity,
-                    reserved_quantity=reserved_quantity,
-                    characteristics=[
-                        SKUCharacteristicResponse(
-                            id=char.id,
-                            name=char.name,
-                            value=char.value,
-                        )
-                        for char in sku.characteristics
-                    ],
-                    created_at=sku.created_at,
-                    updated_at=sku.updated_at,
-                )
-            )
-
-        return ProductDetailResponse(
+    def _to_public_detail(self, product: Product) -> ProductPublicResponse:
+        return ProductPublicResponse(
             id=product.id,
             seller_id=product.seller_id,
             category_id=product.category_id,
@@ -411,31 +364,75 @@ class ProductService:
             slug=product.slug,
             description=product.description,
             status=product.status.value,
+            images=[ProductImageResponse.model_validate(image) for image in product.images],
+            characteristics=[
+                ProductCharacteristicResponse.model_validate(char)
+                for char in product.characteristics
+            ],
+            skus=[
+                SKUPublicResponse(
+                    id=sku.id,
+                    product_id=sku.product_id,
+                    name=sku.name,
+                    price=sku.price,
+                    discount=sku.discount,
+                    stock_quantity=sku.active_quantity + sku.reserved_quantity,
+                    active_quantity=sku.active_quantity,
+                    article=sku.article,
+                    images=sku.image_payload(),
+                    characteristics=[
+                        SKUCharacteristicResponse.model_validate(char)
+                        for char in sku.characteristics
+                    ],
+                )
+                for sku in product.skus
+            ],
+            created_at=product.created_at,
+            updated_at=product.updated_at,
+        )
+
+    async def _to_detail_response(self, product: Product) -> ProductDetailResponse:
+        blocked = product.status in (ProductStatus.BLOCKED, ProductStatus.HARD_BLOCKED)
+        blocking_reason = None
+        if blocked and product.blocking_reason_id is not None:
+            title = product.blocking_reason_title
+            if title is None:
+                # Older verdicts only stored the reason ID.
+                reason = await self.session.get(ProductBlockingReason, product.blocking_reason_id)
+                title = reason.title if reason is not None else None
+            if title is not None:
+                blocking_reason = BlockingReason(
+                    id=product.blocking_reason_id,
+                    title=title,
+                    comment=product.moderator_comment or "",
+                )
+
+        public = self._to_public_detail(product)
+        return ProductDetailResponse(
+            **public.model_dump(exclude={"skus"}),
             deleted=product.deleted,
             blocking_reason_id=product.blocking_reason_id,
             moderator_comment=product.moderator_comment,
             blocked=blocked,
             blocking_reason=blocking_reason,
-            field_reports=field_reports,
-            images=[
-                ProductImageResponse(
-                    id=img.id,
-                    url=img.url,
-                    ordering=img.ordering,
+            field_reports=[
+                FieldReport(
+                    field_name=report.get("field_name", ""),
+                    sku_id=report.get("sku_id"),
+                    comment=report.get("comment") or "",
                 )
-                for img in product.images
+                for report in product.field_reports or []
             ],
-            characteristics=[
-                ProductCharacteristicResponse(
-                    id=char.id,
-                    name=char.name,
-                    value=char.value,
+            skus=[
+                SKUResponse(
+                    **public_sku.model_dump(),
+                    cost_price=sku.cost_price,
+                    reserved_quantity=sku.reserved_quantity,
+                    created_at=sku.created_at,
+                    updated_at=sku.updated_at,
                 )
-                for char in product.characteristics
+                for sku, public_sku in zip(product.skus, public.skus, strict=True)
             ],
-            skus=skus,
-            created_at=product.created_at,
-            updated_at=product.updated_at,
         )
 
     def _to_response(self, product: Product) -> ProductResponse:

@@ -111,7 +111,7 @@ ruff check src tests
 - **Сервисный режим** — заголовок `X-Service-Key`:
   - `b2b_to_mod_key` — B2B → Moderation (`POST /api/v1/events/product`, приём модерации).
   - `mod_to_b2b_key` / `b2b_to_b2c_key` — Moderation→B2B и B2B→B2C события.
-  - `b2b_to_mod_key` / `b2b_to_b2c_key` — доступ к service-режиму `GET /api/v1/products/{id}`.
+  - `mod_to_b2b_key` / `b2b_to_b2c_key` — доступ к service-режиму `GET /api/v1/products/{id}`.
 - `seller_id`/`buyer_id`/`moderator_id` **всегда** берутся из JWT (`claims["sub"]`), никогда из тела запроса (защита от IDOR).
 
 ## API Endpoints
@@ -132,7 +132,7 @@ ruff check src tests
 **PATCH — тело:** частичное обновление (`title`, `description`, `category_id`, `images`, `characteristics`).
 **Ошибки:** 400 (валидация/категория), 401 (нет/невалидный JWT), 403 (HARD_BLOCKED: «Cannot edit/delete hard-blocked product»), 404 (не найдено/чужой товар).
 
-> `seller_id` всегда из JWT. `GET /{id}`: seller-режим отдаёт `cost_price`/`reserved_quantity`, service-режим возвращает их `null` и не проверяет ownership. Чужой товар в seller-режиме → **404** (защита от перебора ID). `blocked=true` только для `BLOCKED`/`HARD_BLOCKED`.
+> `seller_id` всегда из JWT. `GET /{id}`: seller-режим отдаёт `cost_price` и `reserved_quantity`. Service-режим выдаёт публичную схему SKU и даёт доступ к карточкам любых продавцов. Чужой товар в seller-режиме → **404** (защита от перебора ID). `blocked=true` только для `BLOCKED`/`HARD_BLOCKED`.
 
 ### SKU — `/api/v1/skus`
 
@@ -262,7 +262,7 @@ ruff check src tests
 Отдельная таблица `product_characteristics` (нормализация 3NF): простая фильтрация через `JOIN` + `WHERE name = ... AND value = ...`, эффективные стандартные индексы по `(product_id, name)`. Альтернативы (JSONB, EAV) отвергнуты — сложнее запросы/сопровождение.
 
 ### Два режима доступа к `GET /products/{id}`
-Один view с проверкой `X-Service-Key` в начале обработчика: service-режим не проверяет ownership и скрывает `cost_price`/`reserved_quantity` (`null`); иначе — seller-режим по JWT. Альтернатива с двумя view отвергнута — риск рассинхронизации и удвоение кода.
+Один обработчик выбирает режим доступа по `X-Service-Key` или JWT. Для межсервисного чтения используется отдельная модель карточки. Общие поля SKU строятся из одной модели, а себестоимость и резерв добавляются при формировании ответа продавцу.
 
 ### Outbox-паттерн для событий
 События в Moderation/B2C публикуются через таблицу `outbox_events` с `idempotency_key`, что гарантирует доставку и защиту от дублей при ретраях.
