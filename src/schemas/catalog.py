@@ -3,6 +3,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.schemas.cart import ImageRef
+
 CatalogSort = Literal[
     "rating",
     "popularity",
@@ -11,6 +13,14 @@ CatalogSort = Literal[
     "date_desc",
     "discount_desc",
 ]
+
+
+class CatalogFilter(BaseModel):
+    category_id: uuid.UUID | None = None
+    price_min: Annotated[int, Field(ge=0)] | None = None
+    price_max: Annotated[int, Field(ge=0)] | None = None
+    seller_id: uuid.UUID | None = None
+    attributes: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class CatalogProductCard(BaseModel):
@@ -22,7 +32,7 @@ class CatalogProductCard(BaseModel):
     price: int
     min_price: int
     image: str | None = None
-    images: list[str] = []
+    images: list[ImageRef]
     in_stock: bool
     has_stock: bool
     is_in_cart: bool = False
