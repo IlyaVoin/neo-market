@@ -1,8 +1,8 @@
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ModerationEventType = Literal["MODERATED", "BLOCKED"]
 
@@ -40,6 +40,10 @@ class ModerationEventRequest(BaseModel):
 # --- POST /api/v1/moderation/events (OpenAPI b2b.yaml) ---
 
 
+class ModerationFieldReport(FieldReportIn):
+    comment: str
+
+
 class ModerationEventOpenAPIRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -50,8 +54,14 @@ class ModerationEventOpenAPIRequest(BaseModel):
     moderator_id: uuid.UUID | None = None
     moderator_comment: str | None = None
     blocking_reason_id: uuid.UUID | None = None
-    field_reports: list[FieldReportIn] | None = None
+    field_reports: list[ModerationFieldReport] | None = None
     occurred_at: datetime
+
+    @model_validator(mode="after")
+    def require_blocking_reason(self) -> Self:
+        if self.event_type == "BLOCKED" and self.blocking_reason_id is None:
+            raise ValueError("blocking_reason_id is required for BLOCKED events")
+        return self
 
 
 # --- POST /api/v1/products/{product_id}/approve (canon moderation-flows.md#approve-product) ---

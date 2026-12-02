@@ -694,7 +694,7 @@ class TestCatalogB2C:
                 assert response.status_code == code
 
         product_id = uuid.uuid4()
-        await EventPublisher(session).publish_b2c_event("PRODUCT_BLOCKED", product_id, [])
+        await EventPublisher(session).publish_product_blocked(product_id, "Test reason", uuid.uuid4())
         await session.flush()
         statement = select(OutboxEvent).where(OutboxEvent.aggregate_id == product_id)
         assert (await session.scalars(statement)).one().service_key == "outgoing-key"

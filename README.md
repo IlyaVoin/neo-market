@@ -206,10 +206,12 @@ ruff check src tests
 | Метод | Путь | Auth | Назначение |
 |-------|------|------|------------|
 | POST | `/events/moderation` | `X-Service-Key` (`mod_to_b2b_key`) | Приём события модерации (канон, `status` + `hard_block`) |
-| POST | `/moderation/events` | `X-Service-Key` (`mod_to_b2b_key`) | Приём события (OpenAPI-схема `event_type`) → 204 |
+| POST | `/moderation/events` | `X-Service-Key` (`mod_to_b2b_key`) | Приём события по OpenAPI → 204, ошибки входных данных → 400 |
 | POST | `/products/{product_id}/approve` | JWT модератора | Одобрить товар (MOD-3) |
 | POST | `/products/{product_id}/decline` | JWT модератора | Блокировка: soft/hard по `hard_block` причины (MOD-4/MOD-5) |
 | POST | `/events/product` | `X-Service-Key` (`b2b_to_mod_key`) | B2B→Moderation: `CREATED`/`EDITED`/`DELETED` (MOD-1) |
+
+Опубликованный маршрут `/moderation/events` требует для блокировки ID причины из справочника, а для каждого замечания — строковый комментарий. После `HARD_BLOCKED` штатные решения сохраняют статус и замечания. При применении блокировки B2B отправляет `PRODUCT_BLOCKED` в `POST /api/v1/b2b/events` сервиса B2C через outbox.
 
 **approve — тело:** `{moderator_comment?}`. **Ответ:** `{product_id, status:"MODERATED"}`.
 **decline — тело:** `{blocking_reason_id, moderator_comment?, field_reports?}`. **Ответ:** `{product_id, status:"BLOCKED"|"HARD_BLOCKED"}`.
@@ -311,7 +313,7 @@ ruff check src tests
 - [x] 6 тестов отмены: `CANCELLED`/`CANCEL_PENDING`, 404/409
 
 ### Модерация: приём событий — `test_moderation.py`
-- [x] 8 тестов: `POST /events/moderation` и `/moderation/events`, идемпотентность, `hard_block`, 404/401
+- [x] `POST /events/moderation` и `/moderation/events`, идемпотентность, терминальность, проверка решения и доставка в B2C
 
 ### Модерация: одобрение (MOD-3) — `test_moderation_approve.py`
 - [x] 8 тестов: approve → `MODERATED`, каскад в B2C, 404/403/409

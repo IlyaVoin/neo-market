@@ -9,25 +9,29 @@ from sqlalchemy.orm import aliased
 
 from src.database import async_session_maker
 from src.models import OutboxEvent
-from src.services.event_publisher import B2B_EVENT_PATH, SKU_OUT_OF_STOCK_EVENT
+from src.services.event_publisher import (
+    B2B_EVENT_PATH,
+    PRODUCT_BLOCKED_EVENT,
+    SKU_OUT_OF_STOCK_EVENT,
+)
 
 logger = logging.getLogger(__name__)
 
 
 async def deliver_moderation_events(session: AsyncSession, client: httpx.AsyncClient) -> None:
-    await _deliver_events(session, client, stock_events=False)
+    await _deliver_events(session, client, for_b2c=False)
 
 
-async def deliver_stock_events(session: AsyncSession, client: httpx.AsyncClient) -> None:
-    await _deliver_events(session, client, stock_events=True)
+async def deliver_b2c_events(session: AsyncSession, client: httpx.AsyncClient) -> None:
+    await _deliver_events(session, client, for_b2c=True)
 
 
 async def _deliver_events(
-    session: AsyncSession, client: httpx.AsyncClient, *, stock_events: bool
+    session: AsyncSession, client: httpx.AsyncClient, *, for_b2c: bool
 ) -> None:
     earlier = aliased(OutboxEvent)
-    is_stock_event = OutboxEvent.event_type == SKU_OUT_OF_STOCK_EVENT
-    matches_destination = is_stock_event if stock_events else ~is_stock_event
+    is_b2c_event = OutboxEvent.event_type.in_((PRODUCT_BLOCKED_EVENT, SKU_OUT_OF_STOCK_EVENT))
+    matches_destination = is_b2c_event if for_b2c else ~is_b2c_event
     has_earlier_event = (
         select(earlier.id)
         .where(
