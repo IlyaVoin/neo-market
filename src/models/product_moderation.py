@@ -45,6 +45,9 @@ class ProductModeration(Base):
     moderator_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     moderator_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     blocking_reason_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    blocking_reason_ids: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, nullable=False, server_default="[]"
+    )
     field_reports: Mapped[list] = mapped_column(
         JSONB, default=list, nullable=False, server_default="[]"
     )

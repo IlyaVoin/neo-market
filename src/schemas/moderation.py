@@ -148,3 +148,19 @@ class IncomingB2BEvent(BaseModel):
             if self.event_type == "PRODUCT_EDITED" and self.payload.json_before is None:
                 raise ValueError("json_before is required for PRODUCT_EDITED")
         return self
+
+
+class TicketFieldReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_path: Annotated[str, Field(min_length=1)]
+    message: Annotated[str, Field(max_length=1000)]
+    severity: Literal["INFO", "WARNING", "ERROR"] = "ERROR"
+
+
+class BlockDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    blocking_reason_ids: Annotated[list[uuid.UUID], Field(min_length=1)]
+    comment: Annotated[str, Field(max_length=2000)] | None = None
+    field_reports: list[TicketFieldReport] = Field(default_factory=list)

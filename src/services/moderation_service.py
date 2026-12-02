@@ -56,9 +56,9 @@ class ModerationService:
         product = await self._lock_product(decision.product_id)
         if product.status != ProductStatus.HARD_BLOCKED:
             if decision.event_type == "MODERATED":
-                if not self._is_stale_approval(product, decision):
+                if not self._is_stale_decision(product, decision):
                     self._apply_moderated(product)
-            else:
+            elif decision.hard_block or not self._is_stale_decision(product, decision):
                 await self._apply_blocked(product, decision)
 
         processed.result = {
@@ -75,7 +75,7 @@ class ModerationService:
         )
 
     @staticmethod
-    def _is_stale_approval(product: Product, decision: ModerationDecision) -> bool:
+    def _is_stale_decision(product: Product, decision: ModerationDecision) -> bool:
         changed_at = product.moderation_changed_at
         occurred_at = decision.occurred_at
         if changed_at is None or occurred_at is None:

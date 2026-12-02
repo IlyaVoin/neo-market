@@ -33,6 +33,7 @@ from src.schemas.product import (
 from src.schemas.product_card import ProductCardResponse, ProductCardSku
 from src.schemas.sku import SKUCharacteristicResponse, SKUPublicResponse, SKUResponse
 from src.services.event_publisher import EventPublisher
+from src.services.moderation_approval_service import is_product_hard_blocked
 
 
 class ProductService:
@@ -214,7 +215,7 @@ class ProductService:
         if product is None or product.seller_id != seller_id:
             raise ValueError("Product not found")
 
-        if product.status == ProductStatus.HARD_BLOCKED:
+        if await is_product_hard_blocked(self.session, product):
             raise ValueError("Cannot edit hard-blocked product")
 
         publisher = EventPublisher(self.session)
@@ -263,7 +264,7 @@ class ProductService:
         if product is None or product.seller_id != seller_id:
             raise ValueError("Product not found")
 
-        if product.status == ProductStatus.HARD_BLOCKED:
+        if await is_product_hard_blocked(self.session, product):
             raise ValueError("Cannot delete hard-blocked product")
 
         if product.deleted:

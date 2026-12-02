@@ -7,6 +7,7 @@ from sqlalchemy.orm import selectinload
 from src.models import SKU, Product, ProductStatus, SKUCharacteristic
 from src.schemas.sku import SKUCharacteristicResponse, SKUCreate, SKUResponse
 from src.services.event_publisher import EventPublisher
+from src.services.moderation_approval_service import is_product_hard_blocked
 
 
 class SKUService:
@@ -17,7 +18,7 @@ class SKUService:
     async def create_sku(self, seller_id: uuid.UUID, sku_data: SKUCreate) -> SKUResponse:
         product = await self._get_product_and_validate(sku_data.product_id, seller_id)
 
-        if product.status == ProductStatus.HARD_BLOCKED:
+        if await is_product_hard_blocked(self.session, product):
             raise ValueError("Cannot add SKU to hard-blocked product")
 
         existing_skus_count = await self._count_product_skus(product.id)

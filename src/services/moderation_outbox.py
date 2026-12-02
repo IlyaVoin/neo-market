@@ -12,6 +12,7 @@ from src.models import OutboxEvent
 from src.services.event_publisher import (
     B2B_EVENT_PATH,
     B2B_MODERATION_EVENT_PATH,
+    MODERATION_BLOCKED_EVENT,
     PRODUCT_APPROVED_EVENT,
     PRODUCT_BLOCKED_EVENT,
     SKU_OUT_OF_STOCK_EVENT,
@@ -36,7 +37,7 @@ async def deliver_b2b_decisions(session: AsyncSession, client: httpx.AsyncClient
         session,
         client,
         B2B_MODERATION_EVENT_PATH,
-        OutboxEvent.event_type == PRODUCT_APPROVED_EVENT,
+        OutboxEvent.event_type.in_((PRODUCT_APPROVED_EVENT, MODERATION_BLOCKED_EVENT)),
     )
 
 
