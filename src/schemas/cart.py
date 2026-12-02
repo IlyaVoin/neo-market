@@ -25,20 +25,25 @@ class CartItemUpdateRequest(BaseModel):
     quantity: Annotated[int, Field(ge=1)]
 
 
+class ImageRef(BaseModel):
+    id: uuid.UUID
+    url: str
+    ordering: Annotated[int, Field(ge=0)]
+
+
 class CartItemView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    item_id: uuid.UUID
     sku_id: uuid.UUID
-    product_id: uuid.UUID | None = None
-    title: str | None = None
-    price: int | None = None
-    image: str | None = None
+    product_id: uuid.UUID
+    name: str
     quantity: int
-    available: bool
+    unit_price: int
+    line_total: int
+    available_quantity: int
+    is_available: bool
+    image: ImageRef | None = None
     unavailable_reason: UnavailableReason | None = None
-    available_stock: int | None = None
-    line_total: int = 0
 
 
 class CartSummary(BaseModel):
@@ -67,6 +72,9 @@ class CartResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[CartItemView]
+    items_count: int
+    subtotal: int
+    is_valid: bool
     summary: CartSummary
     checkout_payload: CheckoutPayload
 
@@ -74,14 +82,18 @@ class CartResponse(BaseModel):
 class CartValidationIssue(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    issue_type: str
-    severity: Literal["critical", "warning"]
+    sku_id: uuid.UUID
+    type: Literal[
+        "PRICE_CHANGED", "OUT_OF_STOCK", "QUANTITY_REDUCED", "PRODUCT_BLOCKED", "PRODUCT_DELETED"
+    ]
     message: str
+    old_value: str | int | None = None
+    new_value: str | int | None = None
 
 
 class CartValidationResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     is_valid: bool
-    can_checkout: bool
+    cart: CartResponse
     issues: list[CartValidationIssue]

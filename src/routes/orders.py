@@ -1,11 +1,9 @@
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.config import settings
+from src.auth.buyer import require_buyer_id
 from src.database import get_session
 from src.schemas.errors import Error
 from src.schemas.order import OrderCreateRequest, OrderItemResponse, OrderResponse
@@ -21,33 +19,6 @@ from src.services.order_service import (
 )
 
 router = APIRouter(prefix="/api/v1/orders", tags=["orders"])
-security = HTTPBearer(auto_error=False)
-
-
-def _get_buyer_id(
-    credentials: HTTPAuthorizationCredentials | None = Depends(security),
-) -> uuid.UUID:
-    if credentials is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"code": "UNAUTHORIZED", "message": "Authentication required"},
-        )
-    try:
-        payload = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret,
-            algorithms=[settings.jwt_algorithm],
-        )
-        sub = payload.get("sub")
-        buyer_id = uuid.UUID(sub) if sub is not None else None
-    except (JWTError, ValueError):
-        buyer_id = None
-    if buyer_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"code": "UNAUTHORIZED", "message": "Authentication required"},
-        )
-    return buyer_id
 
 
 def _to_response(order) -> OrderResponse:
@@ -96,7 +67,7 @@ def _to_response(order) -> OrderResponse:
 async def create_order(
     payload: OrderCreateRequest,
     session: AsyncSession = Depends(get_session),
-    buyer_id: uuid.UUID = Depends(_get_buyer_id),
+    buyer_id: uuid.UUID = Depends(require_buyer_id),
     idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> OrderResponse:
     key = idempotency_key_header or (str(payload.idempotency_key) if payload.idempotency_key else None)
@@ -172,7 +143,7 @@ async def create_order(
 async def cancel_order(
     order_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
-    buyer_id: uuid.UUID = Depends(_get_buyer_id),
+    buyer_id: uuid.UUID = Depends(require_buyer_id),
 ) -> OrderResponse:
     service = OrderService(session)
     try:

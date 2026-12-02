@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from src.database import close_db, init_db
 from src.routes import (
+    buyer_auth_router,
     cart_router,
     catalog_router,
     inventory_router,
@@ -55,6 +56,7 @@ app.include_router(skus_router)
 app.include_router(inventory_router)
 app.include_router(moderation_router)
 app.include_router(cart_router)
+app.include_router(buyer_auth_router)
 app.include_router(catalog_router)
 app.include_router(orders_router)
 

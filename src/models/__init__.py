@@ -1,3 +1,4 @@
+from src.models.buyer import Buyer
 from src.models.cart import CartItem
 from src.models.category import Category
 from src.models.enums import ModerationStatus, OrderStatus, ProductStatus
@@ -13,6 +14,7 @@ from src.models.sku import SKU, SKUCharacteristic
 
 __all__ = [
     "Seller",
+    "Buyer",
     "Category",
     "Product",
     "ProductImage",
