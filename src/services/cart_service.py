@@ -1,7 +1,10 @@
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import BigInteger, case, cast, delete, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models import CartItem
@@ -13,6 +16,7 @@ from src.schemas.cart import (
     CartValidationResponse,
     CheckoutItem,
     CheckoutPayload,
+    UnavailableReason,
 )
 from src.services.b2b_client import B2BClient, SkuSnapshot
 
@@ -23,239 +27,197 @@ class CartIdentity:
     session_id: str | None = None
 
 
+class CartItemNotFoundError(ValueError):
+    pass
+
+
+class InsufficientStockError(ValueError):
+    pass
+
+
 class CartService:
     def __init__(self, session: AsyncSession):
         self.session = session
         self.b2b = B2BClient(session)
 
-    # --- identity scoping ---
-
-    def _scope(self, identity: CartIdentity):
+    @staticmethod
+    def _scope(identity: CartIdentity):
         if identity.user_id is not None:
-            return [CartItem.user_id == identity.user_id]
-        return [CartItem.session_id == identity.session_id]
+            return (CartItem.user_id == identity.user_id,)
+        return (CartItem.user_id.is_(None), CartItem.session_id == identity.session_id)
 
-    async def _find_item(self, identity: CartIdentity, item_id: uuid.UUID) -> CartItem | None:
-        stmt = select(CartItem).where(CartItem.id == item_id, *self._scope(identity))
-        result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
-
-    # --- commands ---
-
-    async def add_item(
-        self, identity: CartIdentity, sku_id: uuid.UUID, quantity: int
-    ) -> tuple[CartItemView, bool]:
-        snapshot = (await self.b2b.get_skus_batch([sku_id])).get(sku_id)
-        self._validate_sku_available(snapshot, quantity)
-
-        stmt = select(CartItem).where(*self._scope(identity), CartItem.sku_id == sku_id)
-        existing = (await self.session.execute(stmt)).scalar_one_or_none()
-
-        if existing is not None:
-            existing.quantity += quantity
-            await self.session.flush()
-            created = False
-            item = existing
-        else:
-            item = CartItem(
-                user_id=identity.user_id,
-                session_id=identity.session_id,
-                sku_id=sku_id,
-                quantity=quantity,
-            )
-            self.session.add(item)
-            await self.session.flush()
-            created = True
-
-        view = self._build_view(item, snapshot)
-        return view, created
-
-    async def update_item(
-        self, identity: CartIdentity, item_id: uuid.UUID, quantity: int
-    ) -> CartItemView:
-        item = await self._find_item(identity, item_id)
+    async def _find_item(self, identity: CartIdentity, sku_id: uuid.UUID) -> CartItem:
+        stmt = (
+            select(CartItem)
+            .where(CartItem.sku_id == sku_id, *self._scope(identity))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        item = await self.session.scalar(stmt)
         if item is None:
-            raise ValueError("Cart item not found")
+            raise CartItemNotFoundError("Cart item not found")
+        return item
 
-        snapshot = (await self.b2b.get_skus_batch([item.sku_id])).get(item.sku_id)
-        if snapshot is not None and snapshot.active_quantity < quantity:
-            raise ValueError("Insufficient stock")
+    def _insert_item(
+        self,
+        identity: CartIdentity,
+        sku_id: uuid.UUID,
+        product_id: uuid.UUID,
+        quantity: int,
+    ):
+        dialect = self.session.get_bind().dialect.name
+        insert = sqlite_insert if dialect == "sqlite" else postgresql_insert
+        return insert(CartItem).values(
+            user_id=identity.user_id,
+            session_id=identity.session_id,
+            sku_id=sku_id,
+            product_id=product_id,
+            quantity=quantity,
+        )
 
+    async def add_item(self, identity: CartIdentity, sku_id: uuid.UUID, quantity: int) -> None:
+        snapshot = await self._available_sku(sku_id, quantity)
+        owner_column = CartItem.user_id if identity.user_id is not None else CartItem.session_id
+        new_quantity = cast(CartItem.quantity, BigInteger) + quantity
+        stmt = (
+            self._insert_item(identity, sku_id, snapshot.product_id, quantity)
+            .on_conflict_do_update(
+                index_elements=[owner_column, CartItem.sku_id],
+                index_where=owner_column.is_not(None),
+                set_={"quantity": new_quantity, "updated_at": datetime.now(UTC)},
+                where=new_quantity <= snapshot.active_quantity,
+            )
+            .returning(CartItem.id)
+        )
+        if await self.session.scalar(stmt) is None:
+            raise InsufficientStockError("Insufficient stock")
+
+    async def update_item(self, identity: CartIdentity, sku_id: uuid.UUID, quantity: int) -> None:
+        item = await self._find_item(identity, sku_id)
+        await self._available_sku(sku_id, quantity)
         item.quantity = quantity
         await self.session.flush()
-        return self._build_view(item, snapshot)
 
-    async def delete_item(self, identity: CartIdentity, item_id: uuid.UUID) -> None:
-        item = await self._find_item(identity, item_id)
-        if item is None:
-            raise ValueError("Cart item not found")
+    async def delete_item(self, identity: CartIdentity, sku_id: uuid.UUID) -> None:
+        item = await self._find_item(identity, sku_id)
         await self.session.delete(item)
         await self.session.flush()
 
     async def clear_cart(self, identity: CartIdentity) -> None:
         await self.session.execute(delete(CartItem).where(*self._scope(identity)))
-        await self.session.flush()
-
-    # --- reads ---
 
     async def get_cart(self, identity: CartIdentity) -> CartResponse:
-        stmt = select(CartItem).where(*self._scope(identity)).order_by(CartItem.created_at)
-        items = list((await self.session.execute(stmt)).scalars().all())
-
+        stmt = (
+            select(CartItem)
+            .where(*self._scope(identity))
+            .order_by(CartItem.created_at, CartItem.id)
+            .execution_options(populate_existing=True)
+        )
+        items = (await self.session.scalars(stmt)).all()
         snapshots = await self.b2b.get_skus_batch([item.sku_id for item in items])
         views = [self._build_view(item, snapshots.get(item.sku_id)) for item in items]
-
+        available = [view for view in views if view.is_available]
+        is_valid = all(
+            view.is_available and view.quantity <= view.available_quantity for view in views
+        )
+        subtotal = sum(view.line_total for view in available)
         return CartResponse(
             items=views,
-            summary=self._build_summary(views),
-            checkout_payload=self._build_checkout_payload(views),
+            items_count=sum(view.quantity for view in views),
+            subtotal=subtotal,
+            is_valid=is_valid,
+            summary=CartSummary(
+                total_amount=subtotal,
+                total_items=sum(view.quantity for view in available),
+                unavailable_count=len(views) - len(available),
+                checkout_ready=bool(views) and is_valid,
+            ),
+            checkout_payload=CheckoutPayload(
+                items=[
+                    CheckoutItem(sku_id=view.sku_id, quantity=view.quantity) for view in available
+                ]
+            ),
         )
 
     async def validate(self, identity: CartIdentity) -> CartValidationResponse:
         cart = await self.get_cart(identity)
         issues: list[CartValidationIssue] = []
         for view in cart.items:
-            if not view.available:
+            if not view.is_available:
+                reason = view.unavailable_reason
+                if reason not in ("OUT_OF_STOCK", "PRODUCT_DELETED"):
+                    reason = "PRODUCT_BLOCKED"
                 issues.append(
                     CartValidationIssue(
-                        issue_type=view.unavailable_reason or "UNAVAILABLE",
-                        severity="critical",
-                        message=f"SKU {view.sku_id} недоступен",
+                        sku_id=view.sku_id,
+                        type=reason,
+                        message="Товар недоступен",
                     )
                 )
-            elif view.available_stock is not None and view.available_stock < view.quantity:
+            elif view.available_quantity < view.quantity:
                 issues.append(
                     CartValidationIssue(
-                        issue_type="INSUFFICIENT_STOCK",
-                        severity="warning",
-                        message=f"SKU {view.sku_id}: доступно {view.available_stock}, "
-                        f"в корзине {view.quantity}",
+                        sku_id=view.sku_id,
+                        type="QUANTITY_REDUCED",
+                        message=f"В наличии {view.available_quantity} шт.",
+                        old_value=view.quantity,
+                        new_value=view.available_quantity,
                     )
                 )
-        is_valid = not any(i.severity == "critical" for i in issues)
-        return CartValidationResponse(
-            is_valid=is_valid,
-            can_checkout=cart.summary.checkout_ready,
-            issues=issues,
-        )
-
-    # --- merge (login) ---
+        return CartValidationResponse(is_valid=cart.is_valid, cart=cart, issues=issues)
 
     async def merge_guest_cart(self, user_id: uuid.UUID, session_id: str) -> None:
-        guest_items = list(
-            (
-                await self.session.execute(
-                    select(CartItem).where(CartItem.session_id == session_id)
-                )
-            ).scalars().all()
+        guest_items = await self.session.execute(
+            delete(CartItem)
+            .where(*self._scope(CartIdentity(session_id=session_id)))
+            .returning(CartItem.sku_id, CartItem.product_id, CartItem.quantity)
         )
-        if not guest_items:
-            return
-
-        auth_items = list(
-            (
-                await self.session.execute(
-                    select(CartItem).where(CartItem.user_id == user_id)
+        identity = CartIdentity(user_id=user_id)
+        for guest in sorted(guest_items, key=lambda item: item.sku_id):
+            stmt = self._insert_item(identity, guest.sku_id, guest.product_id, guest.quantity)
+            await self.session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[CartItem.user_id, CartItem.sku_id],
+                    index_where=CartItem.user_id.is_not(None),
+                    set_={
+                        "quantity": case(
+                            (CartItem.quantity < stmt.excluded.quantity, stmt.excluded.quantity),
+                            else_=CartItem.quantity,
+                        ),
+                        "updated_at": datetime.now(UTC),
+                    },
                 )
-            ).scalars().all()
-        )
-        auth_by_sku = {item.sku_id: item for item in auth_items}
-
-        for guest in guest_items:
-            existing = auth_by_sku.get(guest.sku_id)
-            if existing is not None:
-                existing.quantity = max(existing.quantity, guest.quantity)
-                await self.session.delete(guest)
-            else:
-                guest.user_id = user_id
-                guest.session_id = None
-
-        await self.session.flush()
-        # Подчищаем возможные остатки (например, если гость уже был частично перенесён).
-        await self.session.execute(
-            delete(CartItem).where(
-                CartItem.session_id == session_id, CartItem.user_id.is_(None)
             )
-        )
-        await self.session.flush()
 
-    # --- enrichment helpers ---
-
-    @staticmethod
-    def _validate_sku_available(snapshot: SkuSnapshot | None, quantity: int) -> None:
-        if snapshot is None:
-            raise ValueError("SKU not found")
-        if snapshot.product_deleted:
-            raise ValueError("SKU unavailable")
-        if snapshot.product_status != "MODERATED":
-            raise ValueError("SKU unavailable")
+    async def _available_sku(self, sku_id: uuid.UUID, quantity: int) -> SkuSnapshot:
+        snapshot = (await self.b2b.get_skus_batch([sku_id])).get(sku_id)
+        if snapshot is None or snapshot.product_deleted or snapshot.product_status != "MODERATED":
+            raise CartItemNotFoundError("SKU not found or unavailable")
         if snapshot.active_quantity < quantity:
-            raise ValueError("Insufficient stock")
+            raise InsufficientStockError("Insufficient stock")
+        return snapshot
 
     @staticmethod
     def _build_view(item: CartItem, snapshot: SkuSnapshot | None) -> CartItemView:
-        if snapshot is None:
-            return CartItemView(
-                item_id=item.id,
-                sku_id=item.sku_id,
-                quantity=item.quantity,
-                available=False,
-                unavailable_reason="PRODUCT_DELETED",
-                available_stock=0,
-                line_total=0,
-            )
-
-        available = True
-        reason: str | None = None
-        if snapshot.product_deleted:
-            available, reason = False, "PRODUCT_DELETED"
-        elif snapshot.product_status in ("BLOCKED", "HARD_BLOCKED"):
-            available, reason = False, "PRODUCT_BLOCKED"
+        reason: UnavailableReason | None = None
+        if snapshot is None or snapshot.product_deleted:
+            reason = "PRODUCT_DELETED"
         elif snapshot.product_status == "ON_MODERATION":
-            available, reason = False, "ON_MODERATION"
+            reason = "ON_MODERATION"
         elif snapshot.product_status != "MODERATED":
-            available, reason = False, "PRODUCT_BLOCKED"
+            reason = "PRODUCT_BLOCKED"
         elif snapshot.active_quantity <= 0:
-            available, reason = False, "OUT_OF_STOCK"
+            reason = "OUT_OF_STOCK"
 
-        line_total = snapshot.price * item.quantity if available else 0
         return CartItemView(
-            item_id=item.id,
             sku_id=item.sku_id,
-            product_id=snapshot.product_id,
-            title=snapshot.name,
-            price=snapshot.price,
-            image=snapshot.image,
+            product_id=item.product_id,
+            name=f"{snapshot.product_title} — {snapshot.name}" if snapshot else "Товар недоступен",
             quantity=item.quantity,
-            available=available,
+            unit_price=snapshot.price if snapshot else 0,
+            line_total=snapshot.price * item.quantity if snapshot and reason is None else 0,
+            available_quantity=max(0, snapshot.active_quantity) if snapshot else 0,
+            is_available=reason is None,
+            image=snapshot.image_ref if snapshot else None,
             unavailable_reason=reason,
-            available_stock=snapshot.active_quantity,
-            line_total=line_total,
-        )
-
-    @staticmethod
-    def _build_summary(views: list[CartItemView]) -> CartSummary:
-        available_views = [v for v in views if v.available]
-        total_amount = sum(v.line_total for v in views)
-        total_items = sum(v.quantity for v in available_views)
-        unavailable_count = sum(1 for v in views if not v.available)
-        checkout_ready = bool(views) and unavailable_count == 0 and all(
-            v.available_stock is not None and v.available_stock >= v.quantity
-            for v in available_views
-        )
-        return CartSummary(
-            total_amount=total_amount,
-            total_items=total_items,
-            unavailable_count=unavailable_count,
-            checkout_ready=checkout_ready,
-        )
-
-    @staticmethod
-    def _build_checkout_payload(views: list[CartItemView]) -> CheckoutPayload:
-        return CheckoutPayload(
-            items=[
-                CheckoutItem(sku_id=v.sku_id, quantity=v.quantity)
-                for v in views
-                if v.available
-            ]
         )

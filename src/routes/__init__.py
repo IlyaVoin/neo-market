@@ -1,3 +1,4 @@
+from src.routes.buyer_auth import router as buyer_auth_router
 from src.routes.cart import router as cart_router
 from src.routes.catalog import router as catalog_router
 from src.routes.inventory import router as inventory_router
@@ -14,6 +15,7 @@ __all__ = [
     "inventory_router",
     "moderation_router",
     "cart_router",
+    "buyer_auth_router",
     "catalog_router",
     "orders_router",
 ]

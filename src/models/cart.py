@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, text
+from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,7 +11,7 @@ from src.database import Base
 class CartItem(Base):
     """Позиция корзины B2C.
 
-    Хранит минимум: sku_id + quantity + идентичность (user_id или session_id).
+    Хранит идентификаторы SKU, товара и владельца, а также количество.
     Данные товара (цена, наличие) НЕ хранятся — обогащаются из B2B при каждом GET.
     """
 
@@ -27,11 +27,8 @@ class CartItem(Base):
         nullable=True,
     )
     session_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    sku_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("skus.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    sku_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    product_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

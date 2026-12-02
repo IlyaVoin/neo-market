@@ -18,6 +18,7 @@ class SkuSnapshot:
     price: int
     image: str
     active_quantity: int
+    image_ref: dict | None = None
 
 
 class B2BClient:
@@ -46,6 +47,8 @@ class B2BClient:
         result = await self.session.execute(stmt)
         snapshots: dict[uuid.UUID, SkuSnapshot] = {}
         for sku, product in result.all():
+            images = sku.image_payload()
+            image_ref = images[0] | {"ordering": max(0, images[0]["ordering"])} if images else None
             snapshots[sku.id] = SkuSnapshot(
                 sku_id=sku.id,
                 product_id=product.id,
@@ -56,5 +59,6 @@ class B2BClient:
                 price=sku.price,
                 image=sku.image,
                 active_quantity=sku.active_quantity,
+                image_ref=image_ref,
             )
         return snapshots

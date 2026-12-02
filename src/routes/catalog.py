@@ -2,9 +2,10 @@ import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
+from jose import JWTError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth.buyer import read_buyer_access_token
 from src.config import settings
 from src.database import get_session
 from src.schemas.catalog import (
@@ -37,15 +38,8 @@ async def _optional_identity(
 ) -> CartIdentity | None:
     if credentials is not None:
         try:
-            payload = jwt.decode(
-                credentials.credentials,
-                settings.jwt_secret,
-                algorithms=[settings.jwt_algorithm],
-            )
-            sub = payload.get("sub")
-            if sub is not None:
-                return CartIdentity(user_id=uuid.UUID(sub))
-        except (JWTError, ValueError):
+            return CartIdentity(user_id=read_buyer_access_token(credentials.credentials))
+        except (JWTError, KeyError, ValueError):
             pass
     if x_session_id:
         return CartIdentity(session_id=x_session_id)
