@@ -1,18 +1,26 @@
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.buyer import require_buyer_id
 from src.database import get_session
+from src.schemas.cart import CartValidationResponse
 from src.schemas.errors import Error
-from src.schemas.order import OrderCreateRequest, OrderItemResponse, OrderResponse
+from src.schemas.order import (
+    OrderCheckoutResponse,
+    OrderCreateRequest,
+    OrderItemResponse,
+    OrderResponse,
+)
 from src.services.order_service import (
     B2BUnavailableError,
     BodyMismatchError,
     CancelNotAllowedError,
+    CartChangedError,
+    CheckoutOptionNotFoundError,
     EmptyCartError,
-    InvalidQuantityError,
     OrderNotFoundError,
     OrderService,
     ReserveFailedError,
@@ -21,8 +29,8 @@ from src.services.order_service import (
 router = APIRouter(prefix="/api/v1/orders", tags=["orders"])
 
 
-def _to_response(order) -> OrderResponse:
-    return OrderResponse(
+def _to_response(order, *, model=OrderResponse) -> OrderResponse:
+    return model(
         id=order.id,
         buyer_id=order.buyer_id,
         status=order.status.value,
@@ -44,7 +52,9 @@ def _to_response(order) -> OrderResponse:
         subtotal=order.total_amount,
         total=order.total_amount,
         total_amount=order.total_amount,
-        address=order.delivery_address,
+        address=order.address_snapshot,
+        payment_method=order.payment_method_snapshot,
+        comment=order.comment,
         delivery_address=order.delivery_address,
         created_at=order.created_at,
         updated_at=order.updated_at,
@@ -53,14 +63,15 @@ def _to_response(order) -> OrderResponse:
 
 @router.post(
     "",
-    response_model=OrderResponse,
+    response_model=OrderCheckoutResponse,
     status_code=status.HTTP_201_CREATED,
+    response_model_exclude_none=True,
     responses={
-        201: {"model": OrderResponse, "description": "Заказ создан (или уже существует)"},
+        201: {"model": OrderCheckoutResponse, "description": "Заказ создан (или уже существует)"},
         400: {"model": Error, "description": "Invalid request"},
         401: {"model": Error, "description": "Unauthorized"},
         409: {"model": Error, "description": "Reserve failed / idempotency conflict"},
-        422: {"model": Error, "description": "Invalid quantity"},
+        422: {"model": CartValidationResponse, "description": "Cart snapshot has changed"},
         503: {"model": Error, "description": "B2B unavailable"},
     },
 )
@@ -68,39 +79,25 @@ async def create_order(
     payload: OrderCreateRequest,
     session: AsyncSession = Depends(get_session),
     buyer_id: uuid.UUID = Depends(require_buyer_id),
-    idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
-) -> OrderResponse:
-    key = idempotency_key_header or (str(payload.idempotency_key) if payload.idempotency_key else None)
-    if key is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": "INVALID_REQUEST", "message": "Idempotency-Key is required"},
-        )
-    try:
-        idempotency_key = uuid.UUID(key)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"code": "INVALID_REQUEST", "message": "Idempotency-Key must be a UUID"},
-        ) from exc
-
+    idempotency_key: uuid.UUID = Header(alias="Idempotency-Key"),
+) -> OrderCheckoutResponse:
     service = OrderService(session)
     try:
         order, _created = await service.create_order(buyer_id, payload, idempotency_key)
         await session.commit()
         await session.refresh(order)
-    except EmptyCartError as exc:
+    except (EmptyCartError, CheckoutOptionNotFoundError) as exc:
         await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_REQUEST", "message": str(exc)},
         ) from exc
-    except InvalidQuantityError as exc:
+    except CartChangedError as exc:
         await session.rollback()
-        raise HTTPException(
+        return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"code": "INVALID_QUANTITY", "message": str(exc)},
-        ) from exc
+            content=exc.result.model_dump(mode="json", exclude_none=True),
+        )
     except BodyMismatchError as exc:
         await session.rollback()
         raise HTTPException(
@@ -127,7 +124,7 @@ async def create_order(
             },
         ) from exc
 
-    return _to_response(order)
+    return _to_response(order, model=OrderCheckoutResponse)
 
 
 @router.post(

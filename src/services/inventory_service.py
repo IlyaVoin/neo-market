@@ -37,6 +37,7 @@ class ReserveResult:
     failed_items: list[FailedItem] = field(default_factory=list)
     order_id: uuid.UUID | None = None
     reserved_at: datetime | None = None
+    replayed: bool = False
 
     def to_json(self) -> dict:
         return {
@@ -238,6 +239,7 @@ class InventoryService:
         data = cached.result
         return ReserveResult(
             reserved=True,
+            replayed=True,
             items=[
                 ReservedItem(
                     sku_id=uuid.UUID(item["sku_id"]),

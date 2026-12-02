@@ -58,12 +58,13 @@ async def _seed_sku(
 
 
 async def _checkout(
-    client: AsyncClient, token: str, sku_id: uuid.UUID, quantity: int
+    client: AsyncClient, token: str, sku: SKU, quantity: int, prepare_checkout
 ) -> dict:
+    body = await prepare_checkout(token, [(sku, quantity)])
     response = await client.post(
         "/api/v1/orders",
         headers={**_auth(token), "Idempotency-Key": str(uuid.uuid4())},
-        json={"items": [{"sku_id": str(sku_id), "quantity": quantity}]},
+        json=body,
     )
     assert response.status_code == 201, response.text
     return response.json()
@@ -84,10 +85,11 @@ class TestCancelHappyPath:
         session: AsyncSession,
         test_category: Category,
         valid_token: str,
+        prepare_checkout,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=10)
-        order = await _checkout(client, valid_token, sku.id, 2)
+        order = await _checkout(client, valid_token, sku, 2, prepare_checkout)
         order_id = uuid.UUID(order["id"])
 
         await session.refresh(sku)
@@ -113,10 +115,11 @@ class TestCancelHappyPath:
         session: AsyncSession,
         test_category: Category,
         valid_token: str,
+        prepare_checkout,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=5)
-        order = await _checkout(client, valid_token, sku.id, 1)
+        order = await _checkout(client, valid_token, sku, 1, prepare_checkout)
         order_id = uuid.UUID(order["id"])
 
         response = await client.post(
@@ -136,11 +139,12 @@ class TestCancelUnhappyPath:
         session: AsyncSession,
         test_category: Category,
         valid_token: str,
+        prepare_checkout,
         monkeypatch: pytest.MonkeyPatch,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=10)
-        order = await _checkout(client, valid_token, sku.id, 2)
+        order = await _checkout(client, valid_token, sku, 2, prepare_checkout)
         order_id = uuid.UUID(order["id"])
 
         await session.refresh(sku)
@@ -167,10 +171,11 @@ class TestCancelUnhappyPath:
         session: AsyncSession,
         test_category: Category,
         valid_token: str,
+        prepare_checkout,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=10)
-        order = await _checkout(client, valid_token, sku.id, 1)
+        order = await _checkout(client, valid_token, sku, 1, prepare_checkout)
         order_id = uuid.UUID(order["id"])
 
         stored = await _get_order(session, order_id)
@@ -193,10 +198,11 @@ class TestCancelUnhappyPath:
         session: AsyncSession,
         test_category: Category,
         valid_token: str,
+        prepare_checkout,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=10)
-        order = await _checkout(client, valid_token, sku.id, 1)
+        order = await _checkout(client, valid_token, sku, 1, prepare_checkout)
         order_id = uuid.UUID(order["id"])
 
         other_token = _token(uuid.uuid4())
@@ -214,10 +220,11 @@ class TestCancelUnhappyPath:
         session: AsyncSession,
         test_category: Category,
         valid_token: str,
+        prepare_checkout,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=10)
-        order = await _checkout(client, valid_token, sku.id, 1)
+        order = await _checkout(client, valid_token, sku, 1, prepare_checkout)
         order_id = uuid.UUID(order["id"])
 
         response = await client.post(f"/api/v1/orders/{order_id}/cancel")

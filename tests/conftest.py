@@ -117,3 +117,30 @@ async def test_seller(session: AsyncSession, seller_id_from_token: uuid.UUID) ->
     session.add(seller)
     await session.commit()
     return seller
+
+
+@pytest.fixture
+def prepare_checkout(client: AsyncClient):
+    async def prepare(token: str, items=()) -> dict:
+        headers = {"Authorization": f"Bearer {token}"}
+        address = await client.post(
+            "/api/v1/buyers/me/addresses",
+            json={"country": "Россия", "city": "Екатеринбург", "street": "Мира", "building": "19"},
+            headers=headers,
+        )
+        assert address.status_code == 201, address.text
+        payment = await client.post(
+            "/api/v1/buyers/me/payment-methods", json={"type": "SBP"}, headers=headers,
+        )
+        assert payment.status_code == 201, payment.text
+
+        for sku, quantity in items:
+            response = await client.post(
+                "/api/v1/cart/items",
+                json={"sku_id": str(sku.id), "quantity": quantity},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+        return {"address_id": address.json()["id"], "payment_method_id": payment.json()["id"]}
+
+    return prepare

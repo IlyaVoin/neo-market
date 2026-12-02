@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -106,15 +107,25 @@ class CartService:
     async def clear_cart(self, identity: CartIdentity) -> None:
         await self.session.execute(delete(CartItem).where(*self._scope(identity)))
 
-    async def get_cart(self, identity: CartIdentity) -> CartResponse:
+    async def get_items(self, identity: CartIdentity, *, for_update: bool = False) -> Sequence[CartItem]:
         stmt = (
             select(CartItem)
             .where(*self._scope(identity))
             .order_by(CartItem.created_at, CartItem.id)
             .execution_options(populate_existing=True)
         )
-        items = (await self.session.scalars(stmt)).all()
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await self.session.scalars(stmt)).all()
+
+    async def get_cart(self, identity: CartIdentity) -> CartResponse:
+        items = await self.get_items(identity)
         snapshots = await self.b2b.get_skus_batch([item.sku_id for item in items])
+        return self.build_cart(items, snapshots)
+
+    def build_cart(
+        self, items: Sequence[CartItem], snapshots: dict[uuid.UUID, SkuSnapshot],
+    ) -> CartResponse:
         views = [self._build_view(item, snapshots.get(item.sku_id)) for item in items]
         available = [view for view in views if view.is_available]
         is_valid = all(
@@ -140,7 +151,10 @@ class CartService:
         )
 
     async def validate(self, identity: CartIdentity) -> CartValidationResponse:
-        cart = await self.get_cart(identity)
+        return self.validate_view(await self.get_cart(identity))
+
+    @staticmethod
+    def validate_view(cart: CartResponse) -> CartValidationResponse:
         issues: list[CartValidationIssue] = []
         for view in cart.items:
             if not view.is_available:
