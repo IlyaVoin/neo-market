@@ -4,12 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
-class OrderItemRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    sku_id: uuid.UUID
-    quantity: int
+from src.schemas.buyer_checkout import AddressResponse, PaymentMethodResponse
 
 
 class OrderSnapshotItem(BaseModel):
@@ -17,20 +12,15 @@ class OrderSnapshotItem(BaseModel):
 
     sku_id: uuid.UUID
     quantity: Annotated[int, Field(ge=1)]
-    unit_price: int | None = None
+    unit_price: Annotated[int, Field(ge=0)]
 
 
 class OrderCreateRequest(BaseModel):
-    """Запрос на checkout. Принимает канон- и OpenAPI-поля."""
-
     model_config = ConfigDict(extra="forbid")
 
-    idempotency_key: uuid.UUID | None = None
-    items: list[OrderItemRequest]
-    delivery_address: str | None = None
+    address_id: uuid.UUID
+    payment_method_id: uuid.UUID
     comment: str | None = Field(default=None, max_length=1000)
-    address_id: uuid.UUID | None = None
-    payment_method_id: uuid.UUID | None = None
     items_snapshot: list[OrderSnapshotItem] | None = None
 
 
@@ -79,8 +69,14 @@ class OrderResponse(BaseModel):
     delivery_cost: int = 0
     total: int
     total_amount: int
-    address: str | None = None
+    address: AddressResponse | None = None
+    payment_method: PaymentMethodResponse | None = None
     delivery_address: str | None = None
     comment: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class OrderCheckoutResponse(OrderResponse):
+    address: AddressResponse
+    payment_method: PaymentMethodResponse

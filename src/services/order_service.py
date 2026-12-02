@@ -2,18 +2,25 @@ import hashlib
 import json
 import logging
 import uuid
+from dataclasses import replace
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import attributes, selectinload
 
 from src.config import settings
-from src.models import Order
+from src.models import BuyerAddress, BuyerPaymentMethod, Order
 from src.models.enums import OrderStatus
 from src.models.order import OrderItem
-from src.schemas.order import FailedItem, OrderCreateRequest
+from src.schemas.buyer_checkout import AddressResponse, PaymentMethodResponse
+from src.schemas.cart import CartValidationIssue, CartValidationResponse
+from src.schemas.order import FailedItem, OrderCreateRequest, OrderSnapshotItem
 from src.services.b2b_client import B2BClient
+from src.services.cart_service import CartIdentity, CartService
 from src.services.inventory_service import InventoryService
 
 logger = logging.getLogger(__name__)
@@ -25,8 +32,14 @@ class EmptyCartError(Exception):
     """items пуст → 400 INVALID_REQUEST."""
 
 
-class InvalidQuantityError(Exception):
-    """quantity < 1 → 422 INVALID_QUANTITY."""
+class CheckoutOptionNotFoundError(ValueError):
+    pass
+
+
+class CartChangedError(Exception):
+    def __init__(self, result: CartValidationResponse):
+        self.result = result
+        super().__init__("cart snapshot does not match")
 
 
 class ReserveFailedError(Exception):
@@ -62,17 +75,12 @@ class OrderService:
         self.session = session
         self.b2b = B2BClient(session)
         self.inventory = InventoryService(session)
+        self.cart = CartService(session)
 
     @staticmethod
     def _fingerprint(payload: OrderCreateRequest) -> str:
         canonical = json.dumps(
-            {
-                "items": [
-                    {"sku_id": str(item.sku_id), "quantity": item.quantity}
-                    for item in payload.items
-                ],
-                "delivery_address": payload.delivery_address,
-            },
+            payload.model_dump(mode="json", exclude_unset=True),
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -87,11 +95,119 @@ class OrderService:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def _find_replay(self, key: uuid.UUID, fingerprint: str) -> Order | None:
+    async def _find_replay(
+        self, key: uuid.UUID, buyer_id: uuid.UUID, fingerprint: str
+    ) -> Order | None:
         existing = await self._get_by_key(key)
-        if existing is not None and existing.idempotency_fingerprint != fingerprint:
-            raise BodyMismatchError("idempotency_key reused with different body")
+        if existing is not None and (
+            existing.buyer_id != buyer_id or existing.idempotency_fingerprint != fingerprint
+        ):
+            raise BodyMismatchError("Idempotency-Key is already in use")
         return existing
+
+    async def _claim_order(
+        self,
+        key: uuid.UUID,
+        buyer_id: uuid.UUID,
+        fingerprint: str,
+    ) -> Order | None:
+        dialect = self.session.get_bind().dialect.name
+        insert = sqlite_insert if dialect == "sqlite" else postgresql_insert
+        stmt = (
+            insert(Order)
+            .values(
+                buyer_id=buyer_id,
+                status=OrderStatus.CREATED,
+                idempotency_key=key,
+                idempotency_fingerprint=fingerprint,
+                total_amount=0,
+            )
+            .on_conflict_do_nothing(index_elements=["idempotency_key"])
+            .returning(Order)
+        )
+        order = await self.session.scalar(stmt)
+        if order is not None:
+            attributes.set_committed_value(order, "items", [])
+        return order
+
+    async def _checkout_options(
+        self,
+        buyer_id: uuid.UUID,
+        payload: OrderCreateRequest,
+    ) -> tuple[AddressResponse, PaymentMethodResponse]:
+        address = await self.session.scalar(
+            select(BuyerAddress).where(
+                BuyerAddress.id == payload.address_id,
+                BuyerAddress.buyer_id == buyer_id,
+            )
+        )
+        if address is None:
+            raise CheckoutOptionNotFoundError("Delivery address was not found")
+        payment = await self.session.scalar(
+            select(BuyerPaymentMethod).where(
+                BuyerPaymentMethod.id == payload.payment_method_id,
+                BuyerPaymentMethod.buyer_id == buyer_id,
+            )
+        )
+        if payment is None:
+            raise CheckoutOptionNotFoundError("Payment method was not found")
+        return (
+            AddressResponse(id=address.id, created_at=address.created_at, **address.details),
+            PaymentMethodResponse(id=payment.id, created_at=payment.created_at, **payment.details),
+        )
+
+    async def _sku_snapshots(self, sku_ids):
+        try:
+            return await self.b2b.get_skus_batch(sku_ids)
+        except (DBAPIError, SQLAlchemyTimeoutError) as exc:
+            raise B2BUnavailableError("B2B checkout query failed") from exc
+
+    def _check_snapshot(self, expected: list[OrderSnapshotItem], items, snapshots) -> None:
+        cart = self.cart.build_cart(items, snapshots)
+        result = self.cart.validate_view(cart)
+        actual = {item.sku_id: item for item in cart.items}
+        seen = set()
+        changes = []
+        for item in expected:
+            current = actual.get(item.sku_id)
+            current_quantity = current.quantity if current is not None else 0
+            repeated = item.sku_id in seen
+            seen.add(item.sku_id)
+            if repeated or item.quantity != current_quantity:
+                changes.append(
+                    CartValidationIssue(
+                        sku_id=item.sku_id,
+                        type="QUANTITY_REDUCED",
+                        message="Количество в корзине изменилось",
+                        old_value=item.quantity,
+                        new_value=current_quantity,
+                    )
+                )
+            elif current is not None and current.unit_price != item.unit_price:
+                changes.append(
+                    CartValidationIssue(
+                        sku_id=item.sku_id,
+                        type="PRICE_CHANGED",
+                        message="Цена изменилась",
+                        old_value=item.unit_price,
+                        new_value=current.unit_price,
+                    )
+                )
+        for sku_id, current in actual.items():
+            if sku_id not in seen:
+                changes.append(
+                    CartValidationIssue(
+                        sku_id=sku_id,
+                        type="QUANTITY_REDUCED",
+                        message="Состав корзины изменился",
+                        old_value=0,
+                        new_value=current.quantity,
+                    )
+                )
+        if changes:
+            result.is_valid = False
+            result.issues.extend(changes)
+            raise CartChangedError(result)
 
     @staticmethod
     def _item_failure(item, snapshot) -> FailedItem | None:
@@ -106,9 +222,7 @@ class OrderService:
                 sku_id=item.sku_id,
                 requested=item.quantity,
                 available=snapshot.active_quantity,
-                reason="OUT_OF_STOCK"
-                if snapshot.active_quantity == 0
-                else "INSUFFICIENT_STOCK",
+                reason="OUT_OF_STOCK" if snapshot.active_quantity == 0 else "INSUFFICIENT_STOCK",
             )
         return None
 
@@ -118,117 +232,101 @@ class OrderService:
         payload: OrderCreateRequest,
         idempotency_key: uuid.UUID,
     ) -> tuple[Order, bool]:
-        if settings.b2b_unavailable:
-            raise B2BUnavailableError("B2B is unavailable")
-
         fingerprint = self._fingerprint(payload)
-
-        # 0. Idempotency check.
-        existing = await self._find_replay(idempotency_key, fingerprint)
+        existing = await self._find_replay(idempotency_key, buyer_id, fingerprint)
         if existing is not None:
             return existing, False
 
-        # 1. Валидация items.
-        self._validate_items(payload)
+        order = await self._claim_order(idempotency_key, buyer_id, fingerprint)
+        if order is None:
+            existing = await self._find_replay(idempotency_key, buyer_id, fingerprint)
+            assert existing is not None
+            return existing, False
 
-        # 2. Проверка наличия/статуса + снапшот цен.
-        sku_ids = [item.sku_id for item in payload.items]
-        snapshots = await self.b2b.get_skus_batch(sku_ids)
+        if settings.b2b_unavailable:
+            raise B2BUnavailableError("B2B is unavailable")
+
+        address, payment = await self._checkout_options(buyer_id, payload)
+        items = await self.cart.get_items(CartIdentity(user_id=buyer_id), for_update=True)
+        if not items and payload.items_snapshot is None:
+            raise EmptyCartError("Cart is empty")
+
+        sku_ids = [item.sku_id for item in items]
+        snapshots = await self._sku_snapshots(sku_ids)
+        if payload.items_snapshot is not None:
+            self._check_snapshot(payload.items_snapshot, items, snapshots)
+        if not items:
+            raise EmptyCartError("Cart is empty")
 
         failures = [
-            f
-            for item in payload.items
-            if (f := self._item_failure(item, snapshots.get(item.sku_id))) is not None
+            failure
+            for item in items
+            if (failure := self._item_failure(item, snapshots.get(item.sku_id))) is not None
         ]
         if failures:
-            existing = await self._find_replay(idempotency_key, fingerprint)
-            if existing is not None:
-                return existing, False
             raise ReserveFailedError(failures)
 
-        # 3. Резервирование (all-or-nothing, идемпотентно по ключу).
-        reserve_result = await self.inventory.reserve(idempotency_key, payload.items)
+        try:
+            reserve_result = await self.inventory.reserve(idempotency_key, items, order_id=order.id)
+        except (DBAPIError, SQLAlchemyTimeoutError) as exc:
+            raise B2BUnavailableError("B2B reserve failed") from exc
+        except ValueError:
+            # A SKU can disappear between the initial availability check and the stock lock.
+            latest = await self._sku_snapshots(sku_ids)
+            missing = [
+                FailedItem(sku_id=sku_id, reason="SKU_NOT_FOUND")
+                for sku_id in sku_ids
+                if sku_id not in latest
+            ]
+            if missing:
+                raise ReserveFailedError(missing) from None
+            raise
         if not reserve_result.reserved:
             raise ReserveFailedError(
                 [
                     FailedItem(
-                        sku_id=f.sku_id,
-                        requested=f.requested,
-                        available=f.available,
-                        reason=f.reason,
+                        sku_id=item.sku_id,
+                        requested=item.requested,
+                        available=item.available,
+                        reason=item.reason,
                     )
-                    for f in reserve_result.failed_items
+                    for item in reserve_result.failed_items
                 ]
             )
+        if reserve_result.replayed:
+            raise BodyMismatchError("Idempotency-Key is already in use")
 
-        # The reserve claim may have waited for an earlier checkout to commit.
-        existing = await self._find_replay(idempotency_key, fingerprint)
-        if existing is not None:
-            return existing, False
-
-        # 4. Создание заказа + фиксация цен (в общей транзакции).
-        return await self._persist_order(
-            buyer_id, payload, idempotency_key, fingerprint, snapshots
-        )
-
-    @staticmethod
-    def _validate_items(payload: OrderCreateRequest) -> None:
-        if not payload.items:
-            raise EmptyCartError("items is empty")
-        for item in payload.items:
-            if item.quantity < 1:
-                raise InvalidQuantityError("quantity must be >= 1")
-
-    async def _persist_order(
-        self,
-        buyer_id: uuid.UUID,
-        payload: OrderCreateRequest,
-        idempotency_key: uuid.UUID,
-        fingerprint: str,
-        snapshots,
-    ) -> tuple[Order, bool]:
-        order = Order(
-            buyer_id=buyer_id,
-            status=OrderStatus.PAID,
-            idempotency_key=idempotency_key,
-            idempotency_fingerprint=fingerprint,
-            delivery_address=payload.delivery_address,
-            total_amount=0,
-        )
-        self.session.add(order)
-        await self.session.flush()
-
-        total = 0
-        for item in payload.items:
-            snap = snapshots[item.sku_id]
-            line_total = snap.price * item.quantity
-            total += line_total
-            self.session.add(
-                OrderItem(
-                    order_id=order.id,
-                    sku_id=snap.sku_id,
-                    product_id=snap.product_id,
-                    product_title=snap.product_title,
-                    sku_name=snap.name,
-                    image_url=snap.image,
-                    quantity=item.quantity,
-                    unit_price=snap.price,
-                    line_total=line_total,
+        # Reserve holds the stock rows until commit. Read final prices while they are locked.
+        locked_snapshots = await self._sku_snapshots(sku_ids)
+        if payload.items_snapshot is not None:
+            before_reserve = {
+                item.sku_id: replace(
+                    locked_snapshots[item.sku_id],
+                    active_quantity=locked_snapshots[item.sku_id].active_quantity + item.quantity,
                 )
+                for item in items
+            }
+            self._check_snapshot(payload.items_snapshot, items, before_reserve)
+
+        order.status = OrderStatus.PAID
+        order.address_snapshot = address.model_dump(mode="json", exclude_none=True)
+        order.payment_method_snapshot = payment.model_dump(mode="json", exclude_none=True)
+        order.comment = payload.comment
+        order.items = [
+            OrderItem(
+                sku_id=item.sku_id,
+                product_id=(snap := locked_snapshots[item.sku_id]).product_id,
+                product_title=snap.product_title,
+                sku_name=snap.name,
+                image_url=snap.image,
+                quantity=item.quantity,
+                unit_price=snap.price,
+                line_total=snap.price * item.quantity,
             )
-
-        order.total_amount = total
-
-        try:
-            await self.session.flush()
-        except IntegrityError:
-            # Гонка: другой запрос с тем же idempotency_key уже создал заказ.
-            await self.session.rollback()
-            existing = await self._get_by_key(idempotency_key)
-            if existing is not None:
-                return existing, False
-            raise
-
+            for item in items
+        ]
+        order.total_amount = sum(item.line_total for item in order.items)
+        await self.session.flush()
         return order, True
 
     async def _load_owned(self, order_id: uuid.UUID, buyer_id: uuid.UUID) -> Order:
@@ -269,9 +367,7 @@ class OrderService:
         # unreserve упал: откатываем возможные частичные правки SKU и
         # фиксируем намерение отмены (CANCEL_PENDING) для async retry.
         await self.session.rollback()
-        logger.warning(
-            "unreserve failed for order %s, set CANCEL_PENDING: %s", order_id, failure
-        )
+        logger.warning("unreserve failed for order %s, set CANCEL_PENDING: %s", order_id, failure)
         order = await self._load_owned(order_id, buyer_id)
         order.status = OrderStatus.CANCEL_PENDING
         await self.session.flush()

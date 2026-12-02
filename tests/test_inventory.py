@@ -186,15 +186,17 @@ class TestReserve:
         test_category: Category,
         valid_token: str,
         via_checkout: bool,
+        prepare_checkout,
     ):
         product = await _seed_product(session, test_category)
         sku = await _seed_sku(session, product, active_quantity=2)
         items = [{"sku_id": str(sku.id), "quantity": 2}]
         key = str(uuid.uuid4())
         if via_checkout:
+            body = await prepare_checkout(valid_token, [(sku, 2)])
             response = await client.post(
                 "/api/v1/orders",
-                json={"items": items, "delivery_address": "ул. Мира, 19"},
+                json=body,
                 headers={"Authorization": f"Bearer {valid_token}", "Idempotency-Key": key},
             )
             assert response.status_code == 201

@@ -43,6 +43,7 @@ class B2BClient:
             select(SKU, Product)
             .join(Product, SKU.product_id == Product.id)
             .where(SKU.id.in_(sku_ids))
+            .execution_options(populate_existing=True)
         )
         result = await self.session.execute(stmt)
         snapshots: dict[uuid.UUID, SkuSnapshot] = {}
