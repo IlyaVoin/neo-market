@@ -33,7 +33,8 @@ class ProductCreate(BaseModel):
     title: Annotated[str, Field(min_length=1, max_length=255)]
     description: Annotated[str, Field(min_length=1, max_length=5000)]
     category_id: uuid.UUID
-    images: Annotated[list[ProductImageCreate], Field(min_length=1)]
+    slug: str | None = None
+    images: list[ProductImageCreate] = Field(default_factory=list)
     characteristics: list[ProductCharacteristicCreate] = []
 
 
