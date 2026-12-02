@@ -1,42 +1,87 @@
 import uuid
 from datetime import UTC, datetime
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from src.config import settings
-from src.models import OutboxEvent
+from src.models import SKU, OutboxEvent, Product
+
+MODERATION_EVENT_PATH = "/api/v1/b2b/events"
 
 
 class EventPublisher:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def moderation_snapshot(self, product_id: uuid.UUID) -> dict:
+        stmt = (
+            select(Product)
+            .where(Product.id == product_id)
+            .options(
+                selectinload(Product.images),
+                selectinload(Product.characteristics),
+                selectinload(Product.skus).selectinload(SKU.characteristics),
+            )
+            .execution_options(populate_existing=True)
+        )
+        product = (await self.session.scalars(stmt)).one()
+        return {
+            "title": product.title,
+            "description": product.description,
+            "category_id": str(product.category_id),
+            "slug": product.slug,
+            "images": [{"url": image.url, "ordering": image.ordering} for image in product.images],
+            "characteristics": [
+                {"name": char.name, "value": char.value} for char in product.characteristics
+            ],
+            "skus": [
+                {
+                    "id": str(sku.id),
+                    "name": sku.name,
+                    "article": sku.article,
+                    "price": sku.price,
+                    "discount": sku.discount,
+                    "images": sku.image_payload(),
+                    "characteristics": [
+                        {"name": char.name, "value": char.value} for char in sku.characteristics
+                    ],
+                }
+                for sku in sorted(product.skus, key=lambda sku: sku.id)
+            ],
+        }
+
     async def publish_moderation_event(
         self,
         event_type: str,
-        product_id: uuid.UUID,
-        seller_id: uuid.UUID,
-        idempotency_key: uuid.UUID | None = None,
+        product: Product,
+        *,
+        before: dict | None = None,
     ) -> None:
-        if idempotency_key is None:
-            idempotency_key = uuid.uuid4()
-
         payload = {
-            "idempotency_key": str(idempotency_key),
-            "product_id": str(product_id),
-            "seller_id": str(seller_id),
-            "event": event_type,
-            "date": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "product_id": str(product.id),
+            "seller_id": str(product.seller_id),
+            "category_id": str(product.category_id),
+            "json_after": await self.moderation_snapshot(product.id),
         }
+        if before is not None:
+            payload["json_before"] = before
 
-        event = OutboxEvent(
-            event_type=f"product.{event_type.lower()}",
-            aggregate_id=product_id,
-            payload=payload,
-            service_key=settings.b2b_to_mod_key,
-            target_url=f"{settings.moderation_service_url}/api/v1/events/product",
+        self.session.add(
+            OutboxEvent(
+                event_type=f"product.{event_type.lower()}",
+                aggregate_id=product.id,
+                payload={
+                    "event_type": f"PRODUCT_{event_type}",
+                    "idempotency_key": str(uuid.uuid4()),
+                    "occurred_at": datetime.now(UTC).isoformat(),
+                    "payload": payload,
+                },
+                service_key=settings.b2b_to_mod_key,
+                target_url=f"{settings.moderation_service_url.rstrip('/')}{MODERATION_EVENT_PATH}",
+            )
         )
-        self.session.add(event)
 
     async def publish_moderated_to_b2b(
         self,

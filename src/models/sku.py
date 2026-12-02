@@ -3,7 +3,6 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
-    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -11,7 +10,7 @@ from sqlalchemy import (
     String,
     Text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.database import Base
@@ -35,9 +34,11 @@ class SKU(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     price: Mapped[int] = mapped_column(Integer, nullable=False)
-    cost_price: Mapped[int] = mapped_column(Integer, nullable=False)
+    cost_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    article: Mapped[str | None] = mapped_column(Text, nullable=True)
+    images: Mapped[list[dict]] = mapped_column(JSONB, default=list, server_default="[]")
     discount: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    image: Mapped[str] = mapped_column(String(1000), nullable=False)
+    image: Mapped[str] = mapped_column(Text, nullable=False)
     active_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     reserved_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -65,6 +66,14 @@ class SKU(Base):
     )
 
 
+    def image_payload(self) -> list[dict]:
+        if self.images:
+            return self.images
+        if self.image:
+            return [{"id": str(self.id), "url": self.image, "ordering": 0}]
+        return []
+
+
 class SKUCharacteristic(Base):
     __tablename__ = "sku_characteristics"
 
@@ -78,7 +87,7 @@ class SKUCharacteristic(Base):
         ForeignKey("skus.id", ondelete="CASCADE"),
         nullable=False,
     )
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
     value: Mapped[str] = mapped_column(Text, nullable=False)
 
     sku: Mapped["SKU"] = relationship("SKU", back_populates="characteristics")

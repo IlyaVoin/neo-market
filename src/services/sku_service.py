@@ -1,16 +1,12 @@
 import uuid
-from typing import TYPE_CHECKING
 
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.models import Product, ProductStatus, SKU, SKUCharacteristic
-from src.schemas.sku import SKUCharacteristicCreate, SKUCreate, SKUCharacteristicResponse, SKUResponse
+from src.models import SKU, Product, ProductStatus, SKUCharacteristic
+from src.schemas.sku import SKUCharacteristicResponse, SKUCreate, SKUResponse
 from src.services.event_publisher import EventPublisher
-
-if TYPE_CHECKING:
-    pass
 
 
 class SKUService:
@@ -27,13 +23,30 @@ class SKUService:
         existing_skus_count = await self._count_product_skus(product.id)
         is_first_sku = existing_skus_count == 0
 
+        needs_remoderation = product.status in (ProductStatus.MODERATED, ProductStatus.BLOCKED)
+        before = (
+            await self.event_publisher.moderation_snapshot(product.id)
+            if needs_remoderation
+            else None
+        )
+        images = [
+            {"id": str(uuid.uuid4()), "url": image.url, "ordering": image.ordering}
+            for image in sku_data.images
+        ]
+        legacy_image = sku_data.image
+        if "images" not in sku_data.model_fields_set and legacy_image is not None:
+            images = [{"id": str(uuid.uuid4()), "url": legacy_image, "ordering": 0}]
+        images.sort(key=lambda image: image["ordering"])
+
         sku = SKU(
             product_id=product.id,
             name=sku_data.name,
             price=sku_data.price,
             cost_price=sku_data.cost_price,
             discount=sku_data.discount,
-            image=sku_data.image,
+            article=sku_data.article,
+            images=images,
+            image=images[0]["url"] if images else "",
             active_quantity=0,
             reserved_quantity=0,
         )
@@ -54,15 +67,14 @@ class SKUService:
             product.status = ProductStatus.ON_MODERATION
             await self.event_publisher.publish_moderation_event(
                 event_type="CREATED",
-                product_id=product.id,
-                seller_id=product.seller_id,
+                product=product,
             )
-        elif product.status in (ProductStatus.MODERATED, ProductStatus.BLOCKED):
+        elif needs_remoderation:
             product.status = ProductStatus.ON_MODERATION
             await self.event_publisher.publish_moderation_event(
                 event_type="EDITED",
-                product_id=product.id,
-                seller_id=product.seller_id,
+                product=product,
+                before=before,
             )
 
         await self.session.flush()
@@ -78,7 +90,7 @@ class SKUService:
         return self._to_response(sku_with_relations)
 
     async def _get_product_and_validate(self, product_id: uuid.UUID, seller_id: uuid.UUID) -> Product:
-        stmt = select(Product).where(Product.id == product_id)
+        stmt = select(Product).where(Product.id == product_id).with_for_update()
         result = await self.session.execute(stmt)
         product = result.scalar_one_or_none()
 
@@ -103,7 +115,9 @@ class SKUService:
             price=sku.price,
             cost_price=sku.cost_price,
             discount=sku.discount,
-            image=sku.image,
+            article=sku.article,
+            stock_quantity=sku.active_quantity + sku.reserved_quantity,
+            images=sku.image_payload(),
             active_quantity=sku.active_quantity,
             reserved_quantity=sku.reserved_quantity,
             characteristics=[

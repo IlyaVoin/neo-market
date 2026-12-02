@@ -27,6 +27,8 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: 8000
       DEBUG: "false"
+      MODERATION_SERVICE_URL: ${MODERATION_SERVICE_URL:-http://moderation:8000}
+      B2B_TO_MOD_KEY: ${B2B_TO_MOD_KEY:-dev-b2b-to-mod-key}
     ports:
       - "8000:8000"
     depends_on:

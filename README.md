@@ -140,13 +140,14 @@ ruff check src tests
 |-------|------|------------|--------|
 | POST | `""` | Создать SKU (B2B-2) | 201 |
 
-**Тело:** `product_id` (UUID), `name` (1–255), `price` (>0, копейки), `cost_price` (>0), `image` (URL), `discount?`, `characteristics?`.
+Обязательные поля тела — `product_id` (UUID), `name` (1–255) и `price` (≥0, копейки). Дополнительно можно передать `cost_price`, `article`, `discount`, `images` (массив объектов `{url, ordering}`) и `characteristics`. Ответ 201 содержит `stock_quantity`, `article` и `images` с идентификаторами изображений.
 **Ошибки:** 400 (валидация), 401, 403 (HARD_BLOCKED: «Cannot add SKU to hard-blocked product»), 404 (товар не найден/чужой).
 
 **Побочные эффекты (канон B2B-2):**
 - первый SKU для `CREATED` → товар `ON_MODERATION`, событие `CREATED` в Moderation;
 - доп. SKU для `MODERATED`/`BLOCKED` → `ON_MODERATION`, событие `EDITED`;
-- события идут через outbox (`X-Service-Key` + `idempotency_key`).
+- пока товар в `ON_MODERATION`, следующий SKU добавляется без нового события;
+- фоновый обработчик доставляет события из outbox в `POST /api/v1/b2b/events` на `MODERATION_SERVICE_URL`. Повторная попытка использует исходный `idempotency_key`.
 
 ### Резерв склада — `/api/v1`
 
@@ -276,7 +277,7 @@ ruff check src tests
 - [x] `seller_id` только из JWT `sub` (защита от IDOR)
 
 ### B2B-2: Создание SKU — `test_skus.py`
-- [x] `first_sku_transitions_product_to_on_moderation`, `first_sku_emits_created_event_to_moderation`, `second_sku_transitions_moderated_product_to_on_moderation_and_emits_edited`, `add_sku_to_hard_blocked_returns_403`, `missing_image_returns_400`
+- [x] `first_sku_transitions_product_to_on_moderation`, `first_sku_emits_created_event_to_moderation`, `second_sku_no_state_change`, `second_sku_transitions_moderated_product_to_on_moderation_and_emits_edited`, `add_sku_to_hard_blocked_returns_403`, `create_sku_accepts_minimal_request`
 - [x] Товар без SKU не уходит на модерацию (ответственность B2B-2)
 
 ### B2B-5: Просмотр карточки товара — `test_products.py`
