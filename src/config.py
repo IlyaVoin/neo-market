@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     )
     b2c_to_b2b_key: str | None = Field(
         default=None,
-        description="Service key for incoming B2C catalog requests",
+        description="Service key for incoming B2C requests",
     )
 
     @property

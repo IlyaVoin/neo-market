@@ -8,7 +8,8 @@ from sqlalchemy.orm import selectinload
 from src.config import settings
 from src.models import SKU, OutboxEvent, Product
 
-MODERATION_EVENT_PATH = "/api/v1/b2b/events"
+B2B_EVENT_PATH = "/api/v1/b2b/events"
+SKU_OUT_OF_STOCK_EVENT = "sku.out_of_stock"
 
 
 class EventPublisher:
@@ -79,7 +80,7 @@ class EventPublisher:
                     "payload": payload,
                 },
                 service_key=settings.b2b_to_mod_key,
-                target_url=f"{settings.moderation_service_url.rstrip('/')}{MODERATION_EVENT_PATH}",
+                target_url=f"{settings.moderation_service_url.rstrip('/')}{B2B_EVENT_PATH}",
             )
         )
 
@@ -175,17 +176,20 @@ class EventPublisher:
 
         payload = {
             "idempotency_key": str(idempotency_key),
-            "event": "SKU_OUT_OF_STOCK",
-            "sku_id": str(sku_id),
-            "product_id": str(product_id),
-            "date": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "event_type": "SKU_OUT_OF_STOCK",
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "payload": {
+                "sku_id": str(sku_id),
+                "product_id": str(product_id),
+                "available_quantity": 0,
+            },
         }
 
         event = OutboxEvent(
-            event_type="sku.out_of_stock",
+            event_type=SKU_OUT_OF_STOCK_EVENT,
             aggregate_id=sku_id,
             payload=payload,
             service_key=settings.b2b_to_b2c_key,
-            target_url=f"{settings.b2c_service_url}/api/v1/events/inventory",
+            target_url=f"{settings.b2c_service_url.rstrip('/')}{B2B_EVENT_PATH}",
         )
         self.session.add(event)

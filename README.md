@@ -162,7 +162,9 @@ ruff check src tests
 | POST | `/reserve` | Зарезервировать SKU (алиас `/inventory/reserve`) |
 | POST | `/unreserve` | Снять резерв (алиас `/inventory/unreserve`) |
 
-**Тело:** список позиций `{sku_id, quantity}`; проверка остатка. **Ошибки:** 401, 404 (SKU не найден), 409 (недостаточно остатка/конфликт).
+Оба маршрута принимают список позиций `{sku_id, quantity}` и проверяют `X-Service-Key` по `B2C_TO_B2B_KEY`. Для резерва ключ идемпотентности — `idempotency_key`, для снятия — `order_id`. Весь резерв отклоняется с 409 при недостаточном остатке, блокировке или недоступности любого товара.
+
+При переходе остатка SKU к нулю фоновый обработчик отправляет `SKU_OUT_OF_STOCK` на `POST /api/v1/b2b/events` сервиса `B2C_SERVICE_URL` с ключом `B2B_TO_B2C_KEY`. Прямой резерв и оформление заказа используют общий механизм.
 
 ### Корзина — `/api/v1/cart`
 
@@ -258,7 +260,7 @@ ruff check src tests
 | `MOD_TO_B2B_KEY` | `dev-mod-to-b2b-key` | Service-key Moderation→B2B |
 | `B2B_SERVICE_URL` | `http://b2b:8000` | URL сервиса B2B (для доставки событий Moderation) |
 | `B2C_SERVICE_URL` | `http://b2c:8000` | URL сервиса B2C |
-| `B2C_TO_B2B_KEY` | Значение `B2B_TO_B2C_KEY` | Входящий ключ каталога B2C |
+| `B2C_TO_B2B_KEY` | Значение `B2B_TO_B2C_KEY` | Входящий ключ запросов B2C |
 | `B2B_TO_B2C_KEY` | `dev-b2b-to-b2c-key` | Service-key B2B→B2C |
 | `CATALOG_B2B_UNAVAILABLE` | `false` | Имитация недоступности B2B для каталога (тесты/ops) |
 | `B2B_UNAVAILABLE` | `false` | Имитация недоступности B2B для checkout (тесты/ops) |
@@ -302,7 +304,7 @@ ruff check src tests
 - [x] 7 тестов: получение, добавление (201/200), изменение, удаление, очистка, валидация, 404/409
 
 ### Резерв склада — `test_inventory.py`
-- [x] 8 тестов: reserve/unreserve (канон + алиасы), остатки, 404/409
+- [x] reserve/unreserve, атомарность смешанного запроса, конкурентные повторы, ключи и доставка событий
 
 ### Заказы — `test_orders.py`, `test_order_cancel.py`
 - [x] 10 тестов оформления: создание, идемпотентность, 400/409/422/503

@@ -1,3 +1,5 @@
+import secrets
+
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +25,9 @@ router = APIRouter(prefix="/api/v1", tags=["inventory"])
 
 
 async def _verify_service_key(x_service_key: str | None) -> None:
-    if x_service_key != settings.b2b_to_b2c_key:
+    if not x_service_key or not secrets.compare_digest(
+        x_service_key.encode(), settings.b2c_catalog_key.encode()
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "UNAUTHORIZED", "message": "Authorization header is missing"},

@@ -87,6 +87,12 @@ class OrderService:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def _find_replay(self, key: uuid.UUID, fingerprint: str) -> Order | None:
+        existing = await self._get_by_key(key)
+        if existing is not None and existing.idempotency_fingerprint != fingerprint:
+            raise BodyMismatchError("idempotency_key reused with different body")
+        return existing
+
     @staticmethod
     def _item_failure(item, snapshot) -> FailedItem | None:
         if snapshot is None:
@@ -118,10 +124,8 @@ class OrderService:
         fingerprint = self._fingerprint(payload)
 
         # 0. Idempotency check.
-        existing = await self._get_by_key(idempotency_key)
+        existing = await self._find_replay(idempotency_key, fingerprint)
         if existing is not None:
-            if existing.idempotency_fingerprint != fingerprint:
-                raise BodyMismatchError("idempotency_key reused with different body")
             return existing, False
 
         # 1. Валидация items.
@@ -137,6 +141,9 @@ class OrderService:
             if (f := self._item_failure(item, snapshots.get(item.sku_id))) is not None
         ]
         if failures:
+            existing = await self._find_replay(idempotency_key, fingerprint)
+            if existing is not None:
+                return existing, False
             raise ReserveFailedError(failures)
 
         # 3. Резервирование (all-or-nothing, идемпотентно по ключу).
@@ -153,6 +160,11 @@ class OrderService:
                     for f in reserve_result.failed_items
                 ]
             )
+
+        # The reserve claim may have waited for an earlier checkout to commit.
+        existing = await self._find_replay(idempotency_key, fingerprint)
+        if existing is not None:
+            return existing, False
 
         # 4. Создание заказа + фиксация цен (в общей транзакции).
         return await self._persist_order(

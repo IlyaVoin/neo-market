@@ -3,9 +3,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models import SKU
+from src.models import SKU, Product, ProductStatus
 from src.models.inventory import ReserveOperation
 from src.services.event_publisher import EventPublisher
 
@@ -76,7 +78,14 @@ class InventoryService:
         if cached is not None:
             return self._result_from_cache(cached, order_id)
 
+        operation = await self._claim_operation(idempotency_key, RESERVE)
+        if operation is None:
+            cached = await self._get_operation(idempotency_key, RESERVE)
+            assert cached is not None
+            return self._result_from_cache(cached, order_id)
+
         quantities = _aggregate(items)
+        products = await self._lock_products(quantities.keys())
 
         # 2. Блокируем все задействованные SKU в рамках одной транзакции.
         skus = await self._lock_skus(quantities.keys())
@@ -85,6 +94,11 @@ class InventoryService:
         failed_items: list[FailedItem] = []
         for sku in skus:
             requested = quantities[sku.id]
+            product = products[sku.product_id]
+            if product.deleted or product.status != ProductStatus.MODERATED:
+                reason = "PRODUCT_DELETED" if product.deleted else "PRODUCT_BLOCKED"
+                failed_items.append(FailedItem(sku.id, requested, 0, reason))
+                continue
             if sku.active_quantity < requested:
                 reason = "OUT_OF_STOCK" if sku.active_quantity == 0 else "INSUFFICIENT_STOCK"
                 failed_items.append(
@@ -97,7 +111,7 @@ class InventoryService:
                 )
 
         if failed_items:
-            # Ничего не резервируем: транзакция будет закоммичена без изменений.
+            await self.session.delete(operation)
             return ReserveResult(reserved=False, failed_items=failed_items)
 
         # 4. Атомарное списание active -> reserved.
@@ -125,13 +139,7 @@ class InventoryService:
             order_id=order_id,
             reserved_at=reserved_at,
         )
-        self.session.add(
-            ReserveOperation(
-                idempotency_key=idempotency_key,
-                operation_type=RESERVE,
-                result=result.to_json(),
-            )
-        )
+        operation.result = result.to_json()
 
         # 6. Событие SKU_OUT_OF_STOCK в B2C через outbox (в той же транзакции).
         for sku in out_of_stock:
@@ -148,32 +156,63 @@ class InventoryService:
         if cached is not None:
             return self._processed_at_from_cache(cached)
 
+        operation = await self._claim_operation(order_id, UNRESERVE)
+        if operation is None:
+            cached = await self._get_operation(order_id, UNRESERVE)
+            assert cached is not None
+            return self._processed_at_from_cache(cached)
+
         quantities = _aggregate(items)
         skus = await self._lock_skus(quantities.keys())
+        if any(sku.reserved_quantity < quantities[sku.id] for sku in skus):
+            raise ValueError("Insufficient reserved quantity")
 
         processed_at = datetime.now(UTC)
         for sku in skus:
             qty = quantities[sku.id]
-            if sku.reserved_quantity < qty:
-                raise ValueError("Insufficient reserved quantity")
             sku.reserved_quantity -= qty
             sku.active_quantity += qty
 
-        self.session.add(
-            ReserveOperation(
-                idempotency_key=order_id,
-                operation_type=UNRESERVE,
-                result={"processed_at": processed_at.isoformat()},
-            )
-        )
+        operation.result = {"processed_at": processed_at.isoformat()}
         await self.session.flush()
         return processed_at
+
+    async def _claim_operation(
+        self, key: uuid.UUID, operation_type: str
+    ) -> ReserveOperation | None:
+        # The unique index serializes competing claims before either request touches stock.
+        dialect = self.session.get_bind().dialect.name
+        insert = sqlite_insert if dialect == "sqlite" else postgresql_insert
+        stmt = (
+            insert(ReserveOperation)
+            .values(idempotency_key=key, operation_type=operation_type, result={})
+            .on_conflict_do_nothing(index_elements=["idempotency_key", "operation_type"])
+            .returning(ReserveOperation)
+        )
+        return await self.session.scalar(stmt)
+
+    async def _lock_products(self, sku_ids) -> dict[uuid.UUID, Product]:
+        product_ids = select(SKU.product_id).where(SKU.id.in_(list(sku_ids)))
+        stmt = (
+            select(Product)
+            .where(Product.id.in_(product_ids))
+            .order_by(Product.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return {product.id: product for product in await self.session.scalars(stmt)}
 
     async def _lock_skus(self, sku_ids) -> list[SKU]:
         ids = list(sku_ids)
         if not ids:
             return []
-        stmt = select(SKU).where(SKU.id.in_(ids)).with_for_update()
+        stmt = (
+            select(SKU)
+            .where(SKU.id.in_(ids))
+            .order_by(SKU.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         result = await self.session.execute(stmt)
         skus = result.scalars().all()
         found = {sku.id for sku in skus}

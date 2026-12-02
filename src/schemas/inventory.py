@@ -43,7 +43,7 @@ class ReserveFailedItem(BaseModel):
     sku_id: uuid.UUID
     requested: int
     available: int
-    reason: Literal["OUT_OF_STOCK", "INSUFFICIENT_STOCK"]
+    reason: Literal["OUT_OF_STOCK", "INSUFFICIENT_STOCK", "PRODUCT_BLOCKED", "PRODUCT_DELETED"]
 
 
 class ReserveFailureResponse(BaseModel):

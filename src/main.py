@@ -17,19 +17,28 @@ from src.routes import (
     public_products_router,
     skus_router,
 )
-from src.services.moderation_outbox import run_moderation_outbox
+from src.services.moderation_outbox import (
+    deliver_moderation_events,
+    deliver_stock_events,
+    run_outbox,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    worker = asyncio.create_task(run_moderation_outbox())
+    workers = [
+        asyncio.create_task(run_outbox(deliver))
+        for deliver in (deliver_moderation_events, deliver_stock_events)
+    ]
     try:
         yield
     finally:
-        worker.cancel()
-        with suppress(asyncio.CancelledError):
-            await worker
+        for worker in workers:
+            worker.cancel()
+        for worker in workers:
+            with suppress(asyncio.CancelledError):
+                await worker
         await close_db()
 
 
