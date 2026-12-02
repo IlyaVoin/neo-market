@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
 )
@@ -51,6 +52,8 @@ class Product(Base):
         default=ProductStatus.CREATED,
         nullable=False,
     )
+    moderation_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    moderation_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     blocking_reason_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),

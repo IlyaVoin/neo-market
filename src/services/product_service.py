@@ -202,7 +202,12 @@ class ProductService:
         seller_id: uuid.UUID,
         product_data,
     ) -> ProductDetailResponse:
-        stmt = select(Product).where(Product.id == product_id).with_for_update()
+        stmt = (
+            select(Product)
+            .where(Product.id == product_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         result = await self.session.execute(stmt)
         product = result.scalar_one_or_none()
 
@@ -213,7 +218,14 @@ class ProductService:
             raise ValueError("Cannot edit hard-blocked product")
 
         publisher = EventPublisher(self.session)
-        needs_remoderation = product.status in (ProductStatus.MODERATED, ProductStatus.BLOCKED)
+        changes = {
+            name: value
+            for name, value in product_data.model_dump(exclude_none=True).items()
+            if value != getattr(product, name)
+        }
+        needs_remoderation = bool(changes) and product.status in (
+            ProductStatus.ON_MODERATION, ProductStatus.MODERATED, ProductStatus.BLOCKED,
+        )
         before = await publisher.moderation_snapshot(product.id) if needs_remoderation else None
 
         if product_data.title is not None:

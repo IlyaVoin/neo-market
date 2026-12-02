@@ -11,6 +11,8 @@ from src.database import async_session_maker
 from src.models import OutboxEvent
 from src.services.event_publisher import (
     B2B_EVENT_PATH,
+    B2B_MODERATION_EVENT_PATH,
+    PRODUCT_APPROVED_EVENT,
     PRODUCT_BLOCKED_EVENT,
     SKU_OUT_OF_STOCK_EVENT,
 )
@@ -18,20 +20,30 @@ from src.services.event_publisher import (
 logger = logging.getLogger(__name__)
 
 
+_IS_B2C_EVENT = OutboxEvent.event_type.in_((PRODUCT_BLOCKED_EVENT, SKU_OUT_OF_STOCK_EVENT))
+
+
 async def deliver_moderation_events(session: AsyncSession, client: httpx.AsyncClient) -> None:
-    await _deliver_events(session, client, for_b2c=False)
+    await _deliver_events(session, client, B2B_EVENT_PATH, ~_IS_B2C_EVENT)
 
 
 async def deliver_b2c_events(session: AsyncSession, client: httpx.AsyncClient) -> None:
-    await _deliver_events(session, client, for_b2c=True)
+    await _deliver_events(session, client, B2B_EVENT_PATH, _IS_B2C_EVENT)
+
+
+async def deliver_b2b_decisions(session: AsyncSession, client: httpx.AsyncClient) -> None:
+    await _deliver_events(
+        session,
+        client,
+        B2B_MODERATION_EVENT_PATH,
+        OutboxEvent.event_type == PRODUCT_APPROVED_EVENT,
+    )
 
 
 async def _deliver_events(
-    session: AsyncSession, client: httpx.AsyncClient, *, for_b2c: bool
+    session: AsyncSession, client: httpx.AsyncClient, path, event_filter
 ) -> None:
     earlier = aliased(OutboxEvent)
-    is_b2c_event = OutboxEvent.event_type.in_((PRODUCT_BLOCKED_EVENT, SKU_OUT_OF_STOCK_EVENT))
-    matches_destination = is_b2c_event if for_b2c else ~is_b2c_event
     has_earlier_event = (
         select(earlier.id)
         .where(
@@ -47,8 +59,8 @@ async def _deliver_events(
         select(OutboxEvent)
         .where(
             OutboxEvent.processed_at.is_(None),
-            OutboxEvent.target_url.endswith(B2B_EVENT_PATH),
-            matches_destination,
+            OutboxEvent.target_url.endswith(path),
+            event_filter,
             ~has_earlier_event,
         )
         .order_by(OutboxEvent.retry_count, OutboxEvent.created_at)
@@ -63,7 +75,7 @@ async def _deliver_events(
                 headers={"X-Service-Key": event.service_key},
             )
             # Both receivers document 409 as a duplicate of an already accepted event.
-            if response.status_code != 409:
+            if response.status_code != 409 or path == B2B_MODERATION_EVENT_PATH:
                 response.raise_for_status()
         except httpx.HTTPError as exc:
             event.retry_count += 1

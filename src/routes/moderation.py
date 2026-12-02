@@ -11,9 +11,13 @@ from src.schemas.errors import Error
 from src.schemas.moderation import (
     ApproveRequest,
     DeclineRequest,
+    IncomingB2BEvent,
     IncomingProductEvent,
     ModerationEventOpenAPIRequest,
     ModerationEventRequest,
+    QueueClaimRequest,
+    TicketApproveRequest,
+    TicketResponse,
 )
 from src.services.moderation_approval_service import (
     ApproveConflictError,
@@ -62,6 +66,7 @@ def _openapi_decision(payload: ModerationEventOpenAPIRequest) -> ModerationDecis
         idempotency_key=payload.idempotency_key,
         product_id=payload.product_id,
         event_type=payload.event_type,
+        occurred_at=payload.occurred_at,
         hard_block=payload.hard_block,
         blocking_reason_id=payload.blocking_reason_id,
         blocking_reason_title=None,
@@ -70,9 +75,7 @@ def _openapi_decision(payload: ModerationEventOpenAPIRequest) -> ModerationDecis
     )
 
 
-async def _apply(
-    session: AsyncSession, decision: ModerationDecision
-) -> ApplyResult:
+async def _apply(session: AsyncSession, decision: ModerationDecision) -> ApplyResult:
     service = ModerationService(session)
     try:
         result = await service.apply_event(decision)
@@ -158,6 +161,66 @@ def _get_moderator_id(
 
 
 @router.post(
+    "/queue/claim",
+    response_model=TicketResponse,
+    responses={204: {"description": "Queue is empty"}},
+)
+async def claim_ticket(
+    payload: QueueClaimRequest | None = None,
+    session: AsyncSession = Depends(get_session),
+    moderator_id: uuid.UUID = Depends(_get_moderator_id),
+) -> TicketResponse | Response:
+    service = ModerationApprovalService(session)
+    card = await service.claim_ticket(moderator_id, payload or QueueClaimRequest())
+    if card is None:
+        await session.rollback()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    ticket = await service.ticket_response(card)
+    await session.commit()
+    return ticket
+
+
+@router.post(
+    "/tickets/{ticket_id}/approve",
+    response_model=TicketResponse,
+    responses={
+        403: {"model": Error, "description": "Not assigned to you"},
+        404: {"model": Error, "description": "Ticket not found"},
+        409: {"model": Error, "description": "Cannot approve this ticket"},
+    },
+)
+async def approve_ticket(
+    ticket_id: uuid.UUID,
+    payload: TicketApproveRequest | None = None,
+    session: AsyncSession = Depends(get_session),
+    moderator_id: uuid.UUID = Depends(_get_moderator_id),
+) -> TicketResponse:
+    service = ModerationApprovalService(session)
+    try:
+        card = await service.approve_ticket(
+            ticket_id, moderator_id, payload.comment if payload else None
+        )
+        ticket = await service.ticket_response(card)
+        await session.commit()
+        return ticket
+    except (ModerationCardNotFoundError, NotAssignedError, ApproveConflictError) as exc:
+        await session.rollback()
+        raise _approval_error(exc) from exc
+
+
+def _approval_error(
+    exc: ModerationCardNotFoundError | NotAssignedError | ApproveConflictError,
+) -> HTTPException:
+    if isinstance(exc, ModerationCardNotFoundError):
+        http_status, code = status.HTTP_404_NOT_FOUND, "NOT_FOUND"
+    elif isinstance(exc, NotAssignedError):
+        http_status, code = status.HTTP_403_FORBIDDEN, "FORBIDDEN"
+    else:
+        http_status, code = status.HTTP_409_CONFLICT, "CONFLICT"
+    return HTTPException(status_code=http_status, detail={"code": code, "message": str(exc)})
+
+
+@router.post(
     "/products/{product_id}/approve",
     responses={
         200: {"description": "Товар одобрен (MODERATED)"},
@@ -178,24 +241,9 @@ async def approve_product(
     try:
         card = await service.approve_product(product_id, moderator_id, comment)
         await session.commit()
-    except ModerationCardNotFoundError as exc:
+    except (ModerationCardNotFoundError, NotAssignedError, ApproveConflictError) as exc:
         await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "NOT_FOUND", "message": str(exc)},
-        ) from exc
-    except NotAssignedError as exc:
-        await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "FORBIDDEN", "message": str(exc)},
-        ) from exc
-    except ApproveConflictError as exc:
-        await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "CONFLICT", "message": str(exc)},
-        ) from exc
+        raise _approval_error(exc) from exc
 
     return {"product_id": str(card.product_id), "status": card.status.value}
 
@@ -282,3 +330,32 @@ async def receive_product_event(
             detail={"code": "INVALID_REQUEST", "message": str(exc)},
         ) from exc
     return {"result": result}
+
+
+@router.post(
+    "/b2b/events",
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={409: {"model": Error, "description": "Duplicate event"}},
+)
+async def receive_published_product_event(
+    payload: IncomingB2BEvent,
+    session: AsyncSession = Depends(get_session),
+    x_service_key: str | None = Header(default=None, alias="X-Service-Key"),
+) -> Response:
+    await _verify_b2b_key(x_service_key)
+    try:
+        await ModerationApprovalService(session).receive_published_product_event(payload)
+        await session.commit()
+    except DuplicateProductEventError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "CONFLICT", "message": str(exc)},
+        ) from exc
+    except CardNotFoundError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "NOT_FOUND", "message": str(exc)},
+        ) from exc
+    return Response(status_code=status.HTTP_202_ACCEPTED)

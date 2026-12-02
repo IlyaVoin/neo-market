@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -36,6 +36,12 @@ class ProductModeration(Base):
         default=ModerationStatus.PENDING,
         nullable=False,
     )
+    kind: Mapped[str] = mapped_column(String(10), default="CREATE", server_default="CREATE")
+    queue_priority: Mapped[int] = mapped_column(Integer, default=3, server_default="3")
+    product_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    json_before: Mapped[dict | None] = mapped_column(JSONB)
+    json_after: Mapped[dict | None] = mapped_column(JSONB)
     moderator_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     moderator_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     blocking_reason_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
