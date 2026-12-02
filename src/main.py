@@ -19,6 +19,7 @@ from src.routes import (
     public_products_router,
     skus_router,
 )
+from src.services.cancel_retry import run_cancel_retry
 from src.services.moderation_outbox import (
     deliver_b2c_events,
     deliver_moderation_events,
@@ -33,6 +34,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(run_outbox(deliver))
         for deliver in (deliver_moderation_events, deliver_b2c_events)
     ]
+    workers.append(asyncio.create_task(run_cancel_retry()))
     try:
         yield
     finally:

@@ -24,6 +24,12 @@ class OrderCreateRequest(BaseModel):
     items_snapshot: list[OrderSnapshotItem] | None = None
 
 
+class OrderCancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Annotated[str, Field(max_length=500)] | None = None
+
+
 class FailedItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -69,14 +75,14 @@ class OrderResponse(BaseModel):
     delivery_cost: int = 0
     total: int
     total_amount: int
-    address: AddressResponse | None = None
+    address: AddressResponse
     payment_method: PaymentMethodResponse | None = None
     delivery_address: str | None = None
     comment: str | None = None
+    cancel_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
 
 class OrderCheckoutResponse(OrderResponse):
-    address: AddressResponse
     payment_method: PaymentMethodResponse

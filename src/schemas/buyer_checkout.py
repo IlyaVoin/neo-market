@@ -22,6 +22,11 @@ class AddressCreateRequest(BaseModel):
 
 
 class AddressResponse(AddressCreateRequest):
+    # Old checkout records can lack structured delivery components.
+    country: Annotated[str, Field(max_length=100)]
+    city: Annotated[str, Field(max_length=200)]
+    street: Annotated[str, Field(max_length=200)]
+    building: Annotated[str, Field(max_length=50)]
     id: uuid.UUID
     created_at: datetime
 
