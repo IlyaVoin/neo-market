@@ -183,6 +183,10 @@ class ProductService:
         if product.status == ProductStatus.HARD_BLOCKED:
             raise ValueError("Cannot edit hard-blocked product")
 
+        publisher = EventPublisher(self.session)
+        needs_remoderation = product.status in (ProductStatus.MODERATED, ProductStatus.BLOCKED)
+        before = await publisher.moderation_snapshot(product.id) if needs_remoderation else None
+
         if product_data.title is not None:
             product.title = product_data.title
         if product_data.description is not None:
@@ -191,14 +195,9 @@ class ProductService:
             await self._validate_category(product_data.category_id)
             product.category_id = product_data.category_id
 
-        if product.status in (ProductStatus.MODERATED, ProductStatus.BLOCKED):
+        if needs_remoderation:
             product.status = ProductStatus.ON_MODERATION
-            publisher = EventPublisher(self.session)
-            await publisher.publish_moderation_event(
-                event_type="EDITED",
-                product_id=product.id,
-                seller_id=product.seller_id,
-            )
+            await publisher.publish_moderation_event("EDITED", product, before=before)
 
         await self.session.flush()
 

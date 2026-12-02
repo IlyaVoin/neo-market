@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException, RequestValidationError
@@ -15,13 +16,20 @@ from src.routes import (
     products_router,
     skus_router,
 )
+from src.services.moderation_outbox import run_moderation_outbox
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    yield
-    await close_db()
+    worker = asyncio.create_task(run_moderation_outbox())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+        await close_db()
 
 
 app = FastAPI(

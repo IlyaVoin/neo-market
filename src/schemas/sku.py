@@ -8,8 +8,18 @@ from pydantic import BaseModel, ConfigDict, Field
 class SKUCharacteristicCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: Annotated[str, Field(min_length=1, max_length=255)]
-    value: Annotated[str, Field(min_length=1)]
+    name: str
+    value: str
+
+
+class SKUImageCreate(BaseModel):
+    url: str
+    ordering: int = 0
+
+
+class SKUImageResponse(SKUImageCreate):
+    id: uuid.UUID
+    ordering: int
 
 
 class SKUCreate(BaseModel):
@@ -17,11 +27,15 @@ class SKUCreate(BaseModel):
 
     product_id: uuid.UUID
     name: Annotated[str, Field(min_length=1, max_length=255)]
-    price: Annotated[int, Field(gt=0, description="Price in kopecks")]
-    cost_price: Annotated[int, Field(gt=0, description="Cost price in kopecks")]
+    price: Annotated[int, Field(ge=0, description="Price in kopecks")]
+    cost_price: int | None = None
+    article: str | None = None
     discount: Annotated[int, Field(ge=0, description="Discount in kopecks")] = 0
-    image: Annotated[str, Field(min_length=1, max_length=1000)]
-    characteristics: list[SKUCharacteristicCreate] = []
+    images: list[SKUImageCreate] = Field(default_factory=list)
+    image: Annotated[str, Field(min_length=1, max_length=1000)] | None = Field(
+        default=None, json_schema_extra={"deprecated": True}
+    )
+    characteristics: list[SKUCharacteristicCreate] = Field(default_factory=list)
 
 
 class SKUCharacteristicResponse(BaseModel):
@@ -39,9 +53,11 @@ class SKUResponse(BaseModel):
     product_id: uuid.UUID
     name: str
     price: int
-    cost_price: int
+    cost_price: int | None
+    article: str | None
+    stock_quantity: int
     discount: int
-    image: str
+    images: list[SKUImageResponse]
     active_quantity: int
     reserved_quantity: int
     characteristics: list[SKUCharacteristicResponse]
