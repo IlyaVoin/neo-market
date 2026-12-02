@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.schemas.sku import SKUCharacteristicResponse, SKUPublicResponse, SKUResponse
+from src.schemas.sku import SKUPublicResponse, SKUResponse
 
 
 class Error(BaseModel):
@@ -127,47 +127,46 @@ class ProductDetailResponse(ProductPublicResponse):
     skus: list[SKUResponse]
 
 
-class SKUListResponse(BaseModel):
-    """Витринный SKU — без cost_price и reserved_quantity (B2C catalog mode)."""
-
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+class ProductShortResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    product_id: uuid.UUID
-    name: str
-    price: int
-    discount: int
-    image: str
-    active_quantity: int
-    characteristics: list[SKUCharacteristicResponse]
+    title: str
+    slug: str | None
+    status: str
+    category_id: uuid.UUID
+    deleted: bool
     created_at: datetime
-    updated_at: datetime
+    min_price: int | None = None
+    cover_image: str | None = None
 
 
 class ProductPublicShortResponse(BaseModel):
-    """Публичная карточка товара для B2C-каталога (без чувствительных полей)."""
-
-    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    category_id: uuid.UUID
     title: str
     slug: str | None
-    description: str
     status: str
-    images: list[ProductImageResponse]
-    characteristics: list[ProductCharacteristicResponse]
-    skus: list[SKUListResponse] = []
+    category_id: uuid.UUID
     created_at: datetime
-    updated_at: datetime
+    min_price: int
+    cover_image: str | None = None
 
 
 class ProductPublicPaginatedResponse(BaseModel):
-    """Пагинированный ответ catalogs-режима GET /api/v1/products."""
-
-    model_config = ConfigDict(extra="forbid")
-
     items: list[ProductPublicShortResponse]
     total_count: int
     limit: int
     offset: int
+
+
+class ProductPaginatedResponse(BaseModel):
+    items: list[ProductShortResponse]
+    total_count: int
+    limit: int
+    offset: int
+
+
+class PublicProductBatchRequest(BaseModel):
+    product_ids: list[uuid.UUID] = Field(max_length=100)

@@ -48,6 +48,17 @@ class Settings(BaseSettings):
         default="dev-b2b-to-b2c-key",
         description="Service key for B2B to B2C communication",
     )
+    b2c_to_b2b_key: str | None = Field(
+        default=None,
+        description="Service key for incoming B2C catalog requests",
+    )
+
+    @property
+    def b2c_catalog_key(self) -> str:
+        if self.b2c_to_b2b_key is None:
+            return self.b2b_to_b2c_key
+        return self.b2c_to_b2b_key
+
     catalog_b2b_unavailable: bool = Field(
         default=False,
         description="Simulate B2B being unavailable for the catalog (used in tests/ops)",

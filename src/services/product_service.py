@@ -1,12 +1,15 @@
 import uuid
 
-from sqlalchemy import distinct, func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.models import (
     SKU,
     Category,
+    Order,
+    OrderItem,
+    OrderStatus,
     Product,
     ProductBlockingReason,
     ProductCharacteristic,
@@ -20,11 +23,12 @@ from src.schemas.product import (
     ProductCreate,
     ProductDetailResponse,
     ProductImageResponse,
+    ProductPaginatedResponse,
     ProductPublicPaginatedResponse,
     ProductPublicResponse,
     ProductPublicShortResponse,
     ProductResponse,
-    SKUListResponse,
+    ProductShortResponse,
 )
 from src.schemas.product_card import ProductCardResponse, ProductCardSku
 from src.schemas.sku import SKUCharacteristicResponse, SKUPublicResponse, SKUResponse
@@ -242,120 +246,154 @@ class ProductService:
         product.deleted = True
         await self.session.flush()
 
-    async def list_products(
-        self,
-        service_key: str,
-        ids: list[uuid.UUID] | None = None,
-        limit: int = 20,
-        offset: int = 0,
-    ) -> ProductPublicPaginatedResponse:
-        """B2C catalog mode: returns MODERATED, non-deleted products with active_quantity > 0."""
-        from src.models.enums import ProductStatus
+    @staticmethod
+    def _public_visibility():
+        return (
+            Product.status == ProductStatus.MODERATED,
+            Product.deleted.is_(False),
+            Product.skus.any(SKU.active_quantity > 0),
+        )
 
+    @staticmethod
+    def _cover_image():
+        return (
+            select(ProductImage.url)
+            .where(ProductImage.product_id == Product.id)
+            .order_by(ProductImage.ordering, ProductImage.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+
+    async def list_public_products(
+        self,
+        *,
+        category_id: uuid.UUID | None,
+        search: str | None,
+        seller_id: uuid.UUID | None,
+        min_price: int | None,
+        max_price: int | None,
+        filters: dict[str, list[str]],
+        sort: str,
+        limit: int,
+        offset: int,
+    ) -> ProductPublicPaginatedResponse:
+        price = (
+            select(func.min(SKU.price))
+            .where(SKU.product_id == Product.id, SKU.active_quantity > 0)
+            .scalar_subquery()
+        )
+        clauses = list(self._public_visibility())
+        if category_id is not None:
+            clauses.append(Product.category_id == category_id)
+        if seller_id is not None:
+            clauses.append(Product.seller_id == seller_id)
+        if search:
+            clauses.append(
+                or_(
+                    Product.title.icontains(search, autoescape=True),
+                    Product.description.icontains(search, autoescape=True),
+                )
+            )
+        if min_price is not None:
+            clauses.append(price >= min_price)
+        if max_price is not None:
+            clauses.append(price <= max_price)
+        clauses.extend(
+            Product.characteristics.any(
+                (ProductCharacteristic.name == name) & ProductCharacteristic.value.in_(values)
+            )
+            for name, values in filters.items()
+        )
+
+        stmt = select(
+            Product.id, Product.title, Product.slug, Product.status, Product.category_id,
+            Product.created_at, price.label("min_price"), self._cover_image().label("cover_image"),
+        ).where(*clauses)
+        if sort == "price_asc":
+            stmt = stmt.order_by(price.asc())
+        elif sort == "price_desc":
+            stmt = stmt.order_by(price.desc())
+        elif sort == "popular":
+            sold_quantity = (
+                select(func.coalesce(func.sum(OrderItem.quantity), 0))
+                .join(Order, Order.id == OrderItem.order_id)
+                .where(OrderItem.product_id == Product.id, Order.status != OrderStatus.CANCELLED)
+                .scalar_subquery()
+            )
+            stmt = stmt.order_by(sold_quantity.desc())
+
+        return ProductPublicPaginatedResponse(
+            items=[
+                ProductPublicShortResponse.model_validate(row)
+                for row in (await self.session.execute(
+                    stmt.order_by(Product.created_at.desc(), Product.id).limit(limit).offset(offset)
+                )).mappings()
+            ],
+            total_count=await self.session.scalar(select(func.count()).select_from(Product).where(*clauses)),
+            limit=limit,
+            offset=offset,
+        )
+
+    async def batch_public_products(
+        self, product_ids: list[uuid.UUID]
+    ) -> list[ProductPublicResponse]:
+        if not product_ids:
+            return []
         stmt = (
             select(Product)
-            .join(Product.skus)
             .options(
                 selectinload(Product.images),
                 selectinload(Product.characteristics),
                 selectinload(Product.skus).selectinload(SKU.characteristics),
             )
-            .where(
-                Product.status == ProductStatus.MODERATED,
-                Product.deleted.is_(False),
-                SKU.active_quantity > 0,
-            )
-            .order_by(Product.created_at.desc())
-            .distinct()
+            .where(Product.id.in_(product_ids), *self._public_visibility())
         )
+        products = {product.id: product for product in await self.session.scalars(stmt)}
+        return [
+            self._to_public_detail(products[product_id], in_stock_only=True)
+            for product_id in dict.fromkeys(product_ids)
+            if product_id in products
+        ]
 
-        if ids:
-            stmt = stmt.where(Product.id.in_(ids))
-
-        count_stmt = (
-            select(func.count(distinct(Product.id)))
-            .join(Product.skus)
-            .where(
-                Product.status == ProductStatus.MODERATED,
-                Product.deleted.is_(False),
-                SKU.active_quantity > 0,
+    async def list_seller_products(
+        self,
+        seller_id: uuid.UUID,
+        *,
+        status: ProductStatus | None,
+        include_deleted: bool,
+        limit: int,
+        offset: int,
+    ) -> ProductPaginatedResponse:
+        clauses = [Product.seller_id == seller_id]
+        if status is not None:
+            clauses.append(Product.status == status)
+        if not include_deleted:
+            clauses.append(Product.deleted.is_(False))
+        price = select(func.min(SKU.price)).where(SKU.product_id == Product.id).scalar_subquery()
+        stmt = (
+            select(
+                Product.id, Product.title, Product.slug, Product.status, Product.category_id,
+                Product.deleted, Product.created_at, price.label("min_price"),
+                self._cover_image().label("cover_image"),
             )
+            .where(*clauses)
+            .order_by(Product.created_at.desc(), Product.id)
+            .limit(limit)
+            .offset(offset)
         )
-        if ids:
-            count_stmt = count_stmt.where(Product.id.in_(ids))
-        total_result = await self.session.execute(count_stmt)
-        total_count = total_result.scalar_one()
-
-        stmt = stmt.limit(limit).offset(offset)
-        result = await self.session.execute(stmt)
-        products = result.scalars().all()
-
-        items: list[ProductPublicShortResponse] = []
-        for product in products:
-            public_skus = [
-                self._to_public_sku(sku) for sku in product.skus if sku.active_quantity > 0
-            ]
-            if not public_skus:
-                continue
-            items.append(
-                ProductPublicShortResponse(
-                    id=product.id,
-                    category_id=product.category_id,
-                    title=product.title,
-                    slug=product.slug,
-                    description=product.description,
-                    status=product.status.value,
-                    images=[
-                        ProductImageResponse(
-                            id=img.id,
-                            url=img.url,
-                            ordering=img.ordering,
-                        )
-                        for img in product.images
-                    ],
-                    characteristics=[
-                        ProductCharacteristicResponse(
-                            id=char.id,
-                            name=char.name,
-                            value=char.value,
-                        )
-                        for char in product.characteristics
-                    ],
-                    skus=public_skus,
-                    created_at=product.created_at,
-                    updated_at=product.updated_at,
-                )
-            )
-
-        return ProductPublicPaginatedResponse(
-            items=items,
-            total_count=total_count,
+        return ProductPaginatedResponse(
+            items=[
+                ProductShortResponse.model_validate(row)
+                for row in (await self.session.execute(stmt)).mappings()
+            ],
+            total_count=await self.session.scalar(select(func.count()).select_from(Product).where(*clauses)),
             limit=limit,
             offset=offset,
         )
 
-    def _to_public_sku(self, sku: SKU) -> SKUListResponse:
-        return SKUListResponse(
-            id=sku.id,
-            product_id=sku.product_id,
-            name=sku.name,
-            price=sku.price,
-            discount=sku.discount,
-            image=sku.image,
-            active_quantity=sku.active_quantity,
-            characteristics=[
-                SKUCharacteristicResponse(
-                    id=char.id,
-                    name=char.name,
-                    value=char.value,
-                )
-                for char in sku.characteristics
-            ],
-            created_at=sku.created_at,
-            updated_at=sku.updated_at,
-        )
-
-    def _to_public_detail(self, product: Product) -> ProductPublicResponse:
+    def _to_public_detail(
+        self, product: Product, *, in_stock_only: bool = False
+    ) -> ProductPublicResponse:
         return ProductPublicResponse(
             id=product.id,
             seller_id=product.seller_id,
@@ -386,6 +424,7 @@ class ProductService:
                     ],
                 )
                 for sku in product.skus
+                if not in_stock_only or sku.active_quantity > 0
             ],
             created_at=product.created_at,
             updated_at=product.updated_at,

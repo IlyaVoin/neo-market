@@ -111,7 +111,7 @@ ruff check src tests
 - **Сервисный режим** — заголовок `X-Service-Key`:
   - `b2b_to_mod_key` — B2B → Moderation (`POST /api/v1/events/product`, приём модерации).
   - `mod_to_b2b_key` / `b2b_to_b2c_key` — Moderation→B2B и B2B→B2C события.
-  - `mod_to_b2b_key` / `b2b_to_b2c_key` — доступ к service-режиму `GET /api/v1/products/{id}`.
+  - `mod_to_b2b_key` / `b2c_to_b2b_key` — доступ к service-режиму `GET /api/v1/products/{id}`.
 - `seller_id`/`buyer_id`/`moderator_id` **всегда** берутся из JWT (`claims["sub"]`), никогда из тела запроса (защита от IDOR).
 
 ## API Endpoints
@@ -123,7 +123,7 @@ ruff check src tests
 | Метод | Путь | Назначение | Статус |
 |-------|------|------------|--------|
 | POST | `""` | Создать товар (B2B-1) | 201 |
-| GET | `""` | Список товаров (B2C, service-key `b2b_to_b2c_key`), `ids`/`limit`/`offset` | 200 |
+| GET | `""` | Список своих товаров продавца, `limit`/`offset`/`status`/`include_deleted` | 200 |
 | GET | `/{product_id}` | Карточка товара (seller/service-режимы, B2B-5) | 200 |
 | PATCH | `/{product_id}` | Обновить товар | 200 |
 | DELETE | `/{product_id}` | Мягкое удаление (`deleted=true`) | 204 |
@@ -133,6 +133,12 @@ ruff check src tests
 **Ошибки:** 400 (валидация/категория), 401 (нет/невалидный JWT), 403 (HARD_BLOCKED: «Cannot edit/delete hard-blocked product»), 404 (не найдено/чужой товар).
 
 > `seller_id` всегда из JWT. `GET /{id}`: seller-режим отдаёт `cost_price` и `reserved_quantity`. Service-режим выдаёт публичную схему SKU и даёт доступ к карточкам любых продавцов. Чужой товар в seller-режиме → **404** (защита от перебора ID). `blocked=true` только для `BLOCKED`/`HARD_BLOCKED`.
+
+### Публичная витрина B2B
+
+- `GET /api/v1/public/products` возвращает страницу с краткими карточками. Доступны фильтры `category_id`, `search`, `seller_id`, диапазон цен и `filters[имя]`. `min_price` — минимальная цена SKU в наличии в копейках. Сортировка по цене использует это значение.
+- `POST /api/v1/public/products/batch` принимает `{"product_ids": [...]}` (до 100 UUID) и возвращает массив полных публичных карточек доступных товаров.
+- Обе операции используют `B2C_TO_B2B_KEY` и показывают товары в статусе `MODERATED`, без признака удаления и с положительным доступным остатком хотя бы одного SKU.
 
 ### SKU — `/api/v1/skus`
 
@@ -252,6 +258,7 @@ ruff check src tests
 | `MOD_TO_B2B_KEY` | `dev-mod-to-b2b-key` | Service-key Moderation→B2B |
 | `B2B_SERVICE_URL` | `http://b2b:8000` | URL сервиса B2B (для доставки событий Moderation) |
 | `B2C_SERVICE_URL` | `http://b2c:8000` | URL сервиса B2C |
+| `B2C_TO_B2B_KEY` | Значение `B2B_TO_B2C_KEY` | Входящий ключ каталога B2C |
 | `B2B_TO_B2C_KEY` | `dev-b2b-to-b2c-key` | Service-key B2B→B2C |
 | `CATALOG_B2B_UNAVAILABLE` | `false` | Имитация недоступности B2B для каталога (тесты/ops) |
 | `B2B_UNAVAILABLE` | `false` | Имитация недоступности B2B для checkout (тесты/ops) |
