@@ -2,10 +2,11 @@ import uuid
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models import SKU, Product, ProductBlockingReason, ProductStatus
+from src.models import Product, ProductBlockingReason, ProductStatus
 from src.models.moderation import ProcessedEvent
 from src.services.event_publisher import EventPublisher
 
@@ -29,6 +30,10 @@ class ApplyResult:
     status: str
 
 
+class UnknownBlockingReasonError(ValueError):
+    pass
+
+
 class ModerationService:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -38,37 +43,20 @@ class ModerationService:
         # 1. Идемпотентность: уже обработанное событие не даёт побочных эффектов.
         cached = await self._get_processed(decision.idempotency_key)
         if cached is not None:
-            return ApplyResult(
-                duplicate=True,
-                product_id=decision.product_id,
-                status=cached.result.get("status", ""),
-            )
+            return self._replay(cached, decision)
 
-        # 2. Блокируем продукт на время применения.
+        processed = await self._claim_event(decision)
+        if processed is None:
+            cached = await self._get_processed(decision.idempotency_key)
+            assert cached is not None
+            return self._replay(cached, decision)
+
         product = await self._lock_product(decision.product_id)
-
-        # 3. Применяем вердикт + фиксируем факт обработки в одной транзакции.
-        try:
-            processed = ProcessedEvent(
-                idempotency_key=decision.idempotency_key,
-                event_type=decision.event_type,
-                result={},
-            )
-            self.session.add(processed)
-            await self.session.flush()
-        except IntegrityError:
-            # Параллельный дубль: кто-то уже вставил ключ — откатываем свои изменения.
-            await self.session.rollback()
-            return ApplyResult(
-                duplicate=True,
-                product_id=decision.product_id,
-                status=self._resulting_status(decision),
-            )
-
-        if decision.event_type == "MODERATED":
-            self._apply_moderated(product)
-        else:
-            await self._apply_blocked(product, decision)
+        if product.status != ProductStatus.HARD_BLOCKED:
+            if decision.event_type == "MODERATED":
+                self._apply_moderated(product)
+            else:
+                await self._apply_blocked(product, decision)
 
         processed.result = {
             "product_id": str(product.id),
@@ -98,8 +86,9 @@ class ModerationService:
         reason_title = decision.blocking_reason_title
         if reason_title is None and decision.blocking_reason_id is not None:
             reason = await self.session.get(ProductBlockingReason, decision.blocking_reason_id)
-            if reason is not None:
-                reason_title = reason.title
+            if reason is None:
+                raise UnknownBlockingReasonError("blocking_reason_id was not found")
+            reason_title = reason.title
         product.blocking_reason_title = reason_title
         product.moderator_comment = decision.blocking_reason_comment
         product.field_reports = [
@@ -111,35 +100,47 @@ class ModerationService:
             for fr in decision.field_reports
         ]
 
-        sku_ids = await self._product_sku_ids(product.id)
-        await self.event_publisher.publish_b2c_event(
-            event_type="PRODUCT_BLOCKED",
+        await self.event_publisher.publish_product_blocked(
             product_id=product.id,
-            sku_ids=sku_ids,
+            reason=reason_title,
+            idempotency_key=decision.idempotency_key,
         )
 
+    async def _claim_event(self, decision: ModerationDecision) -> ProcessedEvent | None:
+        dialect = self.session.get_bind().dialect.name
+        insert = sqlite_insert if dialect == "sqlite" else postgresql_insert
+        stmt = (
+            insert(ProcessedEvent)
+            .values(
+                idempotency_key=decision.idempotency_key,
+                event_type=decision.event_type,
+                result={},
+            )
+            .on_conflict_do_nothing(index_elements=["idempotency_key"])
+            .returning(ProcessedEvent)
+        )
+        return await self.session.scalar(stmt)
+
     @staticmethod
-    def _resulting_status(decision: ModerationDecision) -> str:
-        if decision.event_type == "MODERATED":
-            return ProductStatus.MODERATED.value
-        return (
-            ProductStatus.HARD_BLOCKED.value
-            if decision.hard_block
-            else ProductStatus.BLOCKED.value
+    def _replay(cached: ProcessedEvent, decision: ModerationDecision) -> ApplyResult:
+        return ApplyResult(
+            duplicate=True,
+            product_id=uuid.UUID(cached.result.get("product_id", str(decision.product_id))),
+            status=cached.result.get("status", ""),
         )
 
     async def _lock_product(self, product_id: uuid.UUID) -> Product:
-        stmt = select(Product).where(Product.id == product_id).with_for_update()
+        stmt = (
+            select(Product)
+            .where(Product.id == product_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         result = await self.session.execute(stmt)
         product = result.scalar_one_or_none()
         if product is None:
             raise ValueError("Product not found")
         return product
-
-    async def _product_sku_ids(self, product_id: uuid.UUID) -> list[uuid.UUID]:
-        stmt = select(SKU.id).where(SKU.product_id == product_id)
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
 
     async def _get_processed(self, key: uuid.UUID) -> ProcessedEvent | None:
         stmt = select(ProcessedEvent).where(ProcessedEvent.idempotency_key == key)

@@ -10,6 +10,7 @@ from src.models import SKU, OutboxEvent, Product
 
 B2B_EVENT_PATH = "/api/v1/b2b/events"
 SKU_OUT_OF_STOCK_EVENT = "sku.out_of_stock"
+PRODUCT_BLOCKED_EVENT = "product.product_blocked"
 
 
 class EventPublisher:
@@ -138,32 +139,26 @@ class EventPublisher:
         )
         self.session.add(event)
 
-    async def publish_b2c_event(
+    async def publish_product_blocked(
         self,
-        event_type: str,
         product_id: uuid.UUID,
-        sku_ids: list[uuid.UUID],
-        idempotency_key: uuid.UUID | None = None,
+        reason: str | None,
+        idempotency_key: uuid.UUID,
     ) -> None:
-        if idempotency_key is None:
-            idempotency_key = uuid.uuid4()
-
-        payload = {
-            "idempotency_key": str(idempotency_key),
-            "event": event_type,
-            "product_id": str(product_id),
-            "sku_ids": [str(sku_id) for sku_id in sku_ids],
-            "date": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        }
-
-        event = OutboxEvent(
-            event_type=f"product.{event_type.lower()}",
-            aggregate_id=product_id,
-            payload=payload,
-            service_key=settings.b2b_to_b2c_key,
-            target_url=f"{settings.b2c_service_url}/api/v1/events/product",
+        self.session.add(
+            OutboxEvent(
+                event_type=PRODUCT_BLOCKED_EVENT,
+                aggregate_id=product_id,
+                payload={
+                    "event_type": "PRODUCT_BLOCKED",
+                    "idempotency_key": str(idempotency_key),
+                    "occurred_at": datetime.now(UTC).isoformat(),
+                    "payload": {"product_id": str(product_id), "reason": reason},
+                },
+                service_key=settings.b2b_to_b2c_key,
+                target_url=f"{settings.b2c_service_url.rstrip('/')}{B2B_EVENT_PATH}",
+            )
         )
-        self.session.add(event)
 
     async def publish_sku_out_of_stock(
         self,

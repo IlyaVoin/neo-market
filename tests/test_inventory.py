@@ -13,7 +13,7 @@ from src.database import Base, get_session
 from src.main import app
 from src.models import SKU, Category, OutboxEvent, Product, ProductStatus
 from src.models.inventory import ReserveOperation
-from src.services.moderation_outbox import deliver_stock_events
+from src.services.moderation_outbox import deliver_b2c_events
 
 SERVICE_HEADERS = {"X-Service-Key": settings.b2c_catalog_key}
 
@@ -235,12 +235,12 @@ class TestReserve:
             return Response(status_code=202)
 
         async with AsyncClient(transport=ASGITransport(app=receiver)) as b2c:
-            await deliver_stock_events(session, b2c)
+            await deliver_b2c_events(session, b2c)
             assert str(sku.id) in available_skus
             assert event.retry_count == 1
             assert event.processed_at is None
-            await deliver_stock_events(session, b2c)
-            await deliver_stock_events(session, b2c)
+            await deliver_b2c_events(session, b2c)
+            await deliver_b2c_events(session, b2c)
 
         assert received == [event.payload, event.payload]
         assert not available_skus

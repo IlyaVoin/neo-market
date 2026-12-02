@@ -24,7 +24,12 @@ from src.services.moderation_approval_service import (
     ModerationCardNotFoundError,
     NotAssignedError,
 )
-from src.services.moderation_service import ApplyResult, ModerationDecision, ModerationService
+from src.services.moderation_service import (
+    ApplyResult,
+    ModerationDecision,
+    ModerationService,
+    UnknownBlockingReasonError,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["moderation"])
 moderator_security = HTTPBearer(auto_error=False)
@@ -71,6 +76,12 @@ async def _apply(
     service = ModerationService(session)
     try:
         result = await service.apply_event(decision)
+    except UnknownBlockingReasonError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_REQUEST", "message": str(exc)},
+        ) from exc
     except ValueError as exc:
         await session.rollback()
         raise HTTPException(

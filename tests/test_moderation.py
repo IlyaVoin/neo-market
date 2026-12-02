@@ -1,13 +1,16 @@
 import uuid
+from datetime import datetime
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI, Header, Response
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config import settings
-from src.models import SKU, Category, OutboxEvent, Product, ProductStatus
+from src.models import SKU, Category, OutboxEvent, Product, ProductBlockingReason, ProductStatus
 from src.models.moderation import ProcessedEvent
+from src.services.moderation_outbox import deliver_b2c_events
 
 MOD_HEADERS = {"X-Service-Key": settings.mod_to_b2b_key}
 
@@ -49,6 +52,43 @@ async def _seed_sku(session: AsyncSession, product: Product) -> SKU:
     await session.commit()
     await session.refresh(sku)
     return sku
+
+
+async def _assert_block_reaches_b2c(
+    session: AsyncSession, product_id: uuid.UUID, reason: str,
+) -> None:
+    event = (await session.scalars(
+        select(OutboxEvent).where(OutboxEvent.event_type == "product.product_blocked")
+    )).one()
+    assert event.processed_at is None
+    receiver = FastAPI()
+    available_products = {str(product_id)}
+    received = []
+
+    @receiver.post("/api/v1/b2b/events")
+    async def receive(body: dict, x_service_key: str = Header()):
+        assert x_service_key == settings.b2b_to_b2c_key
+        assert set(body) == {"event_type", "idempotency_key", "occurred_at", "payload"}
+        assert body["event_type"] == "PRODUCT_BLOCKED"
+        uuid.UUID(body["idempotency_key"])
+        assert datetime.fromisoformat(body["occurred_at"]).tzinfo is not None
+        assert body["payload"] == {"product_id": str(product_id), "reason": reason}
+        received.append(body)
+        if len(received) == 1:
+            return Response(status_code=503)
+        available_products.remove(body["payload"]["product_id"])
+        return Response(status_code=202)
+
+    async with AsyncClient(transport=ASGITransport(app=receiver)) as b2c:
+        await deliver_b2c_events(session, b2c)
+        assert str(product_id) in available_products
+        assert event.processed_at is None
+        await deliver_b2c_events(session, b2c)
+        await deliver_b2c_events(session, b2c)
+
+    assert received == [event.payload, event.payload]
+    assert not available_products
+    assert event.processed_at is not None
 
 
 class TestModerationEvents:
@@ -111,8 +151,8 @@ class TestModerationEvents:
         seller_id_from_token: uuid.UUID,
     ):
         product = await _seed_product(session, test_category, seller_id_from_token)
-        sku = await _seed_sku(session, product)
-        product_id, sku_id = product.id, sku.id
+        await _seed_sku(session, product)
+        product_id = product.id
         reason_id = uuid.uuid4()
 
         response = await client.post(
@@ -144,17 +184,7 @@ class TestModerationEvents:
         assert len(product.field_reports) == 1
         assert product.field_reports[0]["field_name"] == "description"
 
-        # Каскад PRODUCT_BLOCKED в B2C.
-        stmt = select(OutboxEvent).where(OutboxEvent.event_type == "product.product_blocked")
-        result = await session.execute(stmt)
-        events = result.scalars().all()
-        assert len(events) == 1
-        event = events[0]
-        assert event.payload["event"] == "PRODUCT_BLOCKED"
-        assert event.payload["product_id"] == str(product_id)
-        assert event.payload["sku_ids"] == [str(sku_id)]
-        assert event.service_key == settings.b2b_to_b2c_key
-        assert event.target_url.endswith("/api/v1/events/product")
+        await _assert_block_reaches_b2c(session, product_id, product.blocking_reason_title)
 
         # Продавец видит field_reports.
         detail = await client.get(
@@ -198,9 +228,7 @@ class TestModerationEvents:
         await session.refresh(product)
         assert product.status == ProductStatus.HARD_BLOCKED
 
-        stmt = select(OutboxEvent).where(OutboxEvent.event_type == "product.product_blocked")
-        result = await session.execute(stmt)
-        assert len(result.scalars().all()) == 1
+        await _assert_block_reaches_b2c(session, product_id, "Контрафакт")
 
     @pytest.mark.asyncio
     async def test_hard_blocked_product_rejects_seller_edits(
@@ -348,3 +376,94 @@ class TestModerationEdgeCases:
 
         await session.refresh(product)
         assert product.status == ProductStatus.MODERATED
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("later_type", ["MODERATED", "BLOCKED"])
+    async def test_published_verdict_cannot_change_terminal_block(
+        self, client, session, test_category, seller_id_from_token, valid_token, later_type,
+    ):
+        product = await _seed_product(session, test_category, seller_id_from_token)
+        await _seed_sku(session, product)
+        reason = ProductBlockingReason(code="COUNTERFEIT", title="Контрафактный товар")
+        session.add(reason)
+        await session.commit()
+        product_id = product.id
+        reason_id = str(reason.id)
+        body = {
+            "idempotency_key": str(uuid.uuid4()),
+            "product_id": str(product_id),
+            "event_type": "BLOCKED",
+            "occurred_at": "2026-03-15T14:30:00Z",
+            "blocking_reason_id": reason_id,
+            "hard_block": True,
+            "moderator_comment": "Проверьте серийный номер",
+            "field_reports": [{"field_name": "description", "comment": "Неверный номер"}],
+        }
+        first = await client.post("/api/v1/moderation/events", json=body, headers=MOD_HEADERS)
+        assert first.status_code == 204
+
+        later = body | {
+            "idempotency_key": str(uuid.uuid4()),
+            "event_type": later_type,
+            "hard_block": False,
+            "moderator_comment": "Не применять",
+            "field_reports": [],
+        }
+        second = await client.post("/api/v1/moderation/events", json=later, headers=MOD_HEADERS)
+        assert second.status_code == 204
+        events = (await session.scalars(select(OutboxEvent))).all()
+        assert len(events) == 1
+        assert events[0].payload["idempotency_key"] == body["idempotency_key"]
+
+        detail = await client.get(
+            f"/api/v1/products/{product_id}",
+            headers={"Authorization": f"Bearer {valid_token}"},
+        )
+        assert detail.status_code == 200
+        data = detail.json()
+        assert data["status"] == "HARD_BLOCKED"
+        assert data["blocking_reason"] == {
+            "id": reason_id, "title": reason.title, "comment": body["moderator_comment"],
+        }
+        assert data["field_reports"] == [
+            {"field_name": "description", "sku_id": None, "comment": "Неверный номер"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "invalid", ["missing_reason", "unknown_reason", "missing_comment", "null_comment", "numeric_comment"],
+    )
+    async def test_published_verdict_rejects_invalid_block_without_side_effects(
+        self, client, session, test_category, seller_id_from_token, invalid,
+    ):
+        product = await _seed_product(session, test_category, seller_id_from_token)
+        reason = ProductBlockingReason(code="INVALID_DESCRIPTION", title="Ошибки в описании")
+        session.add(reason)
+        await session.commit()
+        body = {
+            "idempotency_key": str(uuid.uuid4()),
+            "product_id": str(product.id),
+            "event_type": "BLOCKED",
+            "occurred_at": "2026-03-15T14:30:00Z",
+            "blocking_reason_id": str(reason.id),
+            "field_reports": [{"field_name": "description", "comment": "Уточните характеристики"}],
+        }
+        if invalid == "missing_reason":
+            del body["blocking_reason_id"]
+        elif invalid == "unknown_reason":
+            body["blocking_reason_id"] = str(uuid.uuid4())
+        elif invalid == "missing_comment":
+            del body["field_reports"][0]["comment"]
+        else:
+            body["field_reports"][0]["comment"] = None if invalid == "null_comment" else 123
+
+        response = await client.post("/api/v1/moderation/events", json=body, headers=MOD_HEADERS)
+        assert response.status_code == 400
+        assert response.json()["code"] == "INVALID_REQUEST"
+        await session.refresh(product)
+        assert product.status == ProductStatus.MODERATED
+        assert product.blocking_reason_id is None
+        assert product.field_reports == []
+        assert (await session.scalars(select(OutboxEvent))).all() == []
+        assert (await session.scalars(select(ProcessedEvent))).all() == []

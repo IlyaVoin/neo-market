@@ -18,8 +18,8 @@ from src.routes import (
     skus_router,
 )
 from src.services.moderation_outbox import (
+    deliver_b2c_events,
     deliver_moderation_events,
-    deliver_stock_events,
     run_outbox,
 )
 
@@ -29,7 +29,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     workers = [
         asyncio.create_task(run_outbox(deliver))
-        for deliver in (deliver_moderation_events, deliver_stock_events)
+        for deliver in (deliver_moderation_events, deliver_b2c_events)
     ]
     try:
         yield
