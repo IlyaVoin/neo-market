@@ -14,6 +14,7 @@ from src.routes import (
     moderation_router,
     orders_router,
     products_router,
+    public_products_router,
     skus_router,
 )
 from src.services.moderation_outbox import run_moderation_outbox
@@ -40,6 +41,7 @@ app = FastAPI(
 )
 
 app.include_router(products_router)
+app.include_router(public_products_router)
 app.include_router(skus_router)
 app.include_router(inventory_router)
 app.include_router(moderation_router)

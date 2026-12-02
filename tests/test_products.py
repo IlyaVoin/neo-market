@@ -3,9 +3,20 @@ import uuid
 import pytest
 from httpx import AsyncClient
 from jose import jwt
+from sqlalchemy import select
 
 from src.config import settings
-from src.models import SKU, Category, Product, ProductBlockingReason, ProductStatus
+from src.models import (
+    SKU,
+    Category,
+    OutboxEvent,
+    Product,
+    ProductBlockingReason,
+    ProductCharacteristic,
+    ProductImage,
+    ProductStatus,
+)
+from src.services.event_publisher import EventPublisher
 
 
 class TestCreateProduct:
@@ -411,10 +422,6 @@ def _make_product(
     return product
 
 
-async def _flush(session):
-    await session.flush()
-
-
 def _make_sku(session, product, *, active_quantity=10, name="SKU", price=1000):
     sku = SKU(
         product_id=product.id,
@@ -460,7 +467,7 @@ class TestCatalogB2C:
         await session.commit()
 
         response = await client.get(
-            "/api/v1/products",
+            "/api/v1/public/products",
             headers={"X-Service-Key": settings.b2b_to_b2c_key},
         )
 
@@ -493,7 +500,7 @@ class TestCatalogB2C:
         await session.commit()
 
         response = await client.get(
-            "/api/v1/products",
+            "/api/v1/public/products",
             headers={"X-Service-Key": settings.b2b_to_b2c_key},
         )
 
@@ -504,8 +511,19 @@ class TestCatalogB2C:
         assert titles == ["Visible"]
 
     @pytest.mark.asyncio
-    async def test_catalog_missing_service_key_returns_401(self, client: AsyncClient):
-        response = await client.get("/api/v1/products")
+    @pytest.mark.parametrize(
+        ("method", "path", "payload"),
+        [
+            ("GET", "/api/v1/public/products", None),
+            ("POST", "/api/v1/public/products/batch", {"product_ids": []}),
+        ],
+    )
+    async def test_catalog_missing_service_key_returns_401(
+        self, client: AsyncClient, valid_token: str, method, path, payload,
+    ):
+        response = await client.request(
+            method, path, json=payload, headers={"Authorization": f"Bearer {valid_token}"},
+        )
         assert response.status_code == 401
         data = response.json()
         assert data["code"] == "UNAUTHORIZED"
@@ -524,7 +542,7 @@ class TestCatalogB2C:
         await session.commit()
 
         response = await client.get(
-            "/api/v1/products",
+            "/api/v1/public/products",
             headers={"X-Service-Key": settings.b2b_to_b2c_key},
         )
 
@@ -536,12 +554,11 @@ class TestCatalogB2C:
         assert "reserved_quantity" not in item
         assert "seller_id" not in item
         assert "blocked" not in item
-        sku = item["skus"][0]
-        assert "cost_price" not in sku
-        assert "reserved_quantity" not in sku
+        assert item["min_price"] == 1000
+        assert "skus" not in item
 
     @pytest.mark.asyncio
-    async def test_catalog_batch_ids_returns_visible_subset(
+    async def test_batch_ids_returns_visible_subset(
         self,
         client: AsyncClient,
         session,
@@ -562,15 +579,141 @@ class TestCatalogB2C:
         _make_sku(session, p_hidden, active_quantity=4)
         await session.commit()
 
-        ids_param = f"{p_visible.id},{p_hidden.id}"
-        response = await client.get(
-            "/api/v1/products",
-            params={"ids": ids_param},
-            headers={"X-Service-Key": settings.b2b_to_b2c_key},
+        unavailable = _make_product(session, seller_id_from_token, test_category.id)
+        deleted = _make_product(session, seller_id_from_token, test_category.id, deleted=True)
+        await session.flush()
+        _make_sku(session, unavailable, active_quantity=0)
+        _make_sku(session, deleted)
+        _make_sku(session, p_visible, active_quantity=0)
+        await session.commit()
+
+        response = await client.post(
+            "/api/v1/public/products/batch",
+            json={"product_ids": list(map(str, [
+                p_visible.id, p_hidden.id, unavailable.id, deleted.id, uuid.uuid4(),
+            ]))},
+            headers={"X-Service-Key": settings.b2c_catalog_key},
         )
 
         assert response.status_code == 200
         data = response.json()
-        titles = [item["title"] for item in data["items"]]
-        assert titles == ["Visible"]
-        assert data["total_count"] == 1
+        assert [item["id"] for item in data] == [str(p_visible.id)]
+        assert data[0]["title"] == "Visible"
+        assert data[0]["seller_id"] == str(seller_id_from_token)
+        assert len(data[0]["skus"]) == 1
+        sku = data[0]["skus"][0]
+        assert {"stock_quantity", "article", "images"} <= sku.keys()
+        assert {"cost_price", "reserved_quantity"}.isdisjoint(sku)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("product_ids", "expected_status"),
+        [([], 200), (["bad-uuid"], 400), ([str(uuid.UUID(int=1))] * 101, 400)],
+    )
+    async def test_public_batch_request_limits(self, client, product_ids, expected_status):
+        response = await client.post(
+            "/api/v1/public/products/batch",
+            json={"product_ids": product_ids},
+            headers={"X-Service-Key": settings.b2c_catalog_key},
+        )
+        assert response.status_code == expected_status
+        if expected_status == 200:
+            assert response.json() == []
+
+    @pytest.mark.asyncio
+    async def test_catalog_filters_sorts_and_pages_by_min_price(
+        self, client, session, seller_id_from_token, test_category,
+    ):
+        other_category = Category(name="Other", path="/other", level=0, is_active=True)
+        session.add(other_category)
+        await session.flush()
+        cheap = _make_product(session, seller_id_from_token, test_category.id, title="Office laptop")
+        expensive = _make_product(session, seller_id_from_token, test_category.id, title="Work notebook")
+        expensive.description = "A LAPTOP for professionals"
+        irrelevant = _make_product(session, seller_id_from_token, test_category.id, title="Tablet")
+        wrong_category = _make_product(
+            session, seller_id_from_token, other_category.id, title="Laptop sleeve",
+        )
+        await session.flush()
+        _make_sku(session, cheap, price=3000)
+        _make_sku(session, cheap, price=0, active_quantity=0)
+        _make_sku(session, expensive, price=5000)
+        _make_sku(session, irrelevant, price=500)
+        _make_sku(session, wrong_category, price=500)
+        session.add_all([
+            ProductImage(product_id=cheap.id, url="/cover.jpg", ordering=0),
+            ProductCharacteristic(product_id=cheap.id, name="brand", value="acme"),
+            ProductCharacteristic(product_id=expensive.id, name="brand", value="acme"),
+        ])
+        await session.commit()
+
+        headers = {"X-Service-Key": settings.b2c_catalog_key}
+        params = {"category_id": str(test_category.id), "search": "laptop", "limit": 1}
+        for sort, expected in (("price_asc", cheap), ("price_desc", expensive)):
+            response = await client.get(
+                "/api/v1/public/products", params=params | {"sort": sort}, headers=headers,
+            )
+            assert response.status_code == 200
+            page = response.json()
+            assert page["total_count"] == 2
+            assert page["items"][0]["id"] == str(expected.id)
+            assert page["items"][0]["min_price"] == (3000 if expected is cheap else 5000)
+
+        response = await client.get(
+            "/api/v1/public/products",
+            params=params | {"sort": "price_desc", "offset": 1},
+            headers=headers,
+        )
+        assert response.json()["items"][0]["cover_image"] == "/cover.jpg"
+
+        response = await client.get(
+            "/api/v1/public/products",
+            params=params | {
+                "seller_id": str(seller_id_from_token), "filters[brand]": "acme",
+                "min_price": 4000, "max_price": 5000,
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200
+        assert response.json()["total_count"] == 1
+        assert response.json()["items"][0]["id"] == str(expensive.id)
+
+    @pytest.mark.asyncio
+    async def test_catalog_and_event_keys_are_independent(self, client, session, monkeypatch):
+        monkeypatch.setattr(settings, "b2c_to_b2b_key", "incoming-key")
+        monkeypatch.setattr(settings, "b2b_to_b2c_key", "outgoing-key")
+
+        for method, path, payload in (
+            ("GET", "/api/v1/public/products", None),
+            ("POST", "/api/v1/public/products/batch", {"product_ids": []}),
+        ):
+            for key, code in (("outgoing-key", 401), ("incoming-key", 200)):
+                response = await client.request(
+                    method, path, json=payload, headers={"X-Service-Key": key},
+                )
+                assert response.status_code == code
+
+        product_id = uuid.uuid4()
+        await EventPublisher(session).publish_b2c_event("PRODUCT_BLOCKED", product_id, [])
+        await session.flush()
+        statement = select(OutboxEvent).where(OutboxEvent.aggregate_id == product_id)
+        assert (await session.scalars(statement)).one().service_key == "outgoing-key"
+
+    @pytest.mark.asyncio
+    async def test_seller_list_preserves_ownership(self, client, session, valid_token,
+                                                   seller_id_from_token, test_category):
+        own = _make_product(session, seller_id_from_token, test_category.id, deleted=True)
+        _make_product(session, uuid.uuid4(), test_category.id)
+        await session.commit()
+
+        denied = await client.get(
+            "/api/v1/products", headers={"X-Service-Key": settings.b2c_catalog_key},
+        )
+        assert denied.status_code == 401
+
+        response = await client.get(
+            "/api/v1/products", params={"include_deleted": "true"},
+            headers={"Authorization": f"Bearer {valid_token}"},
+        )
+        assert response.status_code == 200
+        assert [item["id"] for item in response.json()["items"]] == [str(own.id)]
