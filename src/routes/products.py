@@ -11,6 +11,7 @@ from src.schemas.product import (
     ProductCreate,
     ProductDetailResponse,
     ProductPublicPaginatedResponse,
+    ProductPublicResponse,
     ProductResponse,
     ProductUpdate,
 )
@@ -113,9 +114,9 @@ async def create_product(
 
 @router.get(
     "/{product_id}",
-    response_model=ProductDetailResponse,
+    response_model=ProductDetailResponse | ProductPublicResponse,
     responses={
-        200: {"model": ProductDetailResponse, "description": "Product detail"},
+        200: {"description": "Product detail"},
         400: {"model": Error, "description": "Invalid request"},
         401: {"model": Error, "description": "Unauthorized"},
         404: {"model": Error, "description": "Product not found"},
@@ -126,15 +127,13 @@ async def get_product(
     session: AsyncSession = Depends(get_session),
     seller_id: str | None = Depends(get_optional_seller_id),
     x_service_key: str | None = Header(default=None, alias="X-Service-Key"),
-) -> ProductDetailResponse:
-    service_key: str | None = None
-    if x_service_key is not None and x_service_key in (
-        settings.b2b_to_mod_key,
+) -> ProductDetailResponse | ProductPublicResponse:
+    service_mode = bool(x_service_key) and x_service_key in (
+        settings.mod_to_b2b_key,
         settings.b2b_to_b2c_key,
-    ):
-        service_key = x_service_key
+    )
 
-    if service_key is None and seller_id is None:
+    if not service_mode and seller_id is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "UNAUTHORIZED", "message": "Authorization header is missing"},
@@ -144,8 +143,8 @@ async def get_product(
     try:
         product = await service.get_product(
             product_id,
-            seller_id=uuid.UUID(seller_id) if seller_id is not None else None,
-            service_key=service_key,
+            seller_id=uuid.UUID(seller_id) if not service_mode and seller_id else None,
+            service_mode=service_mode,
         )
         await session.commit()
         return product

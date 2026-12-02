@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models import SKU, Product, ProductStatus
+from src.models import SKU, Product, ProductBlockingReason, ProductStatus
 from src.models.moderation import ProcessedEvent
 from src.services.event_publisher import EventPublisher
 
@@ -95,7 +95,12 @@ class ModerationService:
             ProductStatus.HARD_BLOCKED if decision.hard_block else ProductStatus.BLOCKED
         )
         product.blocking_reason_id = decision.blocking_reason_id
-        product.blocking_reason_title = decision.blocking_reason_title
+        reason_title = decision.blocking_reason_title
+        if reason_title is None and decision.blocking_reason_id is not None:
+            reason = await self.session.get(ProductBlockingReason, decision.blocking_reason_id)
+            if reason is not None:
+                reason_title = reason.title
+        product.blocking_reason_title = reason_title
         product.moderator_comment = decision.blocking_reason_comment
         product.field_reports = [
             {

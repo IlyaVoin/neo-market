@@ -59,6 +59,7 @@ class TestModerationEvents:
         session: AsyncSession,
         test_category: Category,
         seller_id_from_token: uuid.UUID,
+        valid_token: str,
     ):
         product = await _seed_product(
             session,
@@ -93,8 +94,9 @@ class TestModerationEvents:
 
         detail = await client.get(
             f"/api/v1/products/{product_id}",
-            headers={"X-Service-Key": settings.b2b_to_b2c_key},
+            headers={"Authorization": f"Bearer {valid_token}"},
         )
+        assert detail.status_code == 200
         data = detail.json()
         assert data["blocking_reason"] is None
         assert data["field_reports"] == []

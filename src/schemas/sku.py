@@ -46,20 +46,23 @@ class SKUCharacteristicResponse(BaseModel):
     value: str
 
 
-class SKUResponse(BaseModel):
+class SKUPublicResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
     id: uuid.UUID
     product_id: uuid.UUID
     name: str
     price: int
-    cost_price: int | None
     article: str | None
     stock_quantity: int
     discount: int
     images: list[SKUImageResponse]
     active_quantity: int
-    reserved_quantity: int
     characteristics: list[SKUCharacteristicResponse]
+
+
+class SKUResponse(SKUPublicResponse):
+    cost_price: int | None
+    reserved_quantity: int
     created_at: datetime
     updated_at: datetime

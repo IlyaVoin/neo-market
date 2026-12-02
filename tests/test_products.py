@@ -5,7 +5,7 @@ from httpx import AsyncClient
 from jose import jwt
 
 from src.config import settings
-from src.models import Category, Product, ProductStatus, SKU
+from src.models import SKU, Category, Product, ProductBlockingReason, ProductStatus
 
 
 class TestCreateProduct:
@@ -139,6 +139,32 @@ class TestCreateProduct:
 
 class TestGetProduct:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [ProductStatus.CREATED, ProductStatus.ON_MODERATION])
+    async def test_get_product_before_verdict(
+        self, client, session, valid_token, seller_id_from_token, test_category, status,
+    ):
+        product = Product(
+            seller_id=seller_id_from_token,
+            category_id=test_category.id,
+            title="Product before verdict",
+            description="A product description",
+            status=status,
+        )
+        session.add(product)
+        await session.commit()
+
+        response = await client.get(
+            f"/api/v1/products/{product.id}",
+            headers={"Authorization": f"Bearer {valid_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == status.value
+        assert data["blocked"] is False
+        assert data["blocking_reason"] is None
+        assert data["field_reports"] == []
+
+    @pytest.mark.asyncio
     async def test_get_moderated_product_returns_full_payload(
         self,
         client: AsyncClient,
@@ -185,8 +211,16 @@ class TestGetProduct:
         sku_data = data["skus"][0]
         assert sku_data["cost_price"] == 95000
         assert sku_data["reserved_quantity"] == 2
+        assert sku_data["stock_quantity"] == 12
+        assert sku_data["article"] is None
+        assert sku_data["images"] == [{"id": str(sku.id), "url": "/s3/iphone.jpg", "ordering": 0}]
+        assert "image" not in sku_data
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hard_block", "comment", "expected_status"),
+        [(False, "Replace the main photo", "BLOCKED"), (True, None, "HARD_BLOCKED")],
+    )
     async def test_get_blocked_product_returns_blocking_reason_and_field_reports(
         self,
         client: AsyncClient,
@@ -194,32 +228,113 @@ class TestGetProduct:
         valid_token: str,
         seller_id_from_token: uuid.UUID,
         test_category: Category,
+        hard_block: bool,
+        comment: str | None,
+        expected_status: str,
     ):
+        reason = ProductBlockingReason(code="INVALID_PHOTO", title="Incorrect product photo")
         product = Product(
             seller_id=seller_id_from_token,
             category_id=test_category.id,
             title="Blocked Product",
             description="Some description",
-            status=ProductStatus.BLOCKED,
-            blocking_reason_id=uuid.uuid4(),
-            moderator_comment="Trademark violation",
+            status=ProductStatus.ON_MODERATION,
         )
-        session.add(product)
+        session.add_all([reason, product])
+        await session.flush()
+        sku = SKU(product_id=product.id, name="Red", price=9000, image="")
+        session.add(sku)
         await session.commit()
+
+        report = {"field_name": "images[0]", "sku_id": str(sku.id), "comment": "Shows another SKU"}
+        event = {
+            "idempotency_key": str(uuid.uuid4()),
+            "product_id": str(product.id),
+            "event_type": "BLOCKED",
+            "occurred_at": "2026-03-15T14:30:00Z",
+            "blocking_reason_id": str(reason.id),
+            "hard_block": hard_block,
+            "field_reports": [report],
+        }
+        if comment is not None:
+            event["moderator_comment"] = comment
+
+        verdict = await client.post(
+            "/api/v1/moderation/events",
+            json=event,
+            headers={"X-Service-Key": settings.mod_to_b2b_key},
+        )
+        assert verdict.status_code == 204
+        await session.refresh(product)
+        assert product.blocking_reason_title == reason.title
 
         response = await client.get(
             f"/api/v1/products/{product.id}",
             headers={"Authorization": f"Bearer {valid_token}"},
         )
-
         assert response.status_code == 200
         data = response.json()
-        assert data["status"] == "BLOCKED"
+        assert data["status"] == expected_status
         assert data["blocked"] is True
-        assert data["blocking_reason"] is not None
-        assert data["blocking_reason"]["title"] == "Trademark violation"
-        assert data["blocking_reason"]["comment"] == "Trademark violation"
-        assert data["field_reports"] == []
+        assert data["blocking_reason"] == {
+            "id": str(reason.id), "title": reason.title, "comment": comment or "",
+        }
+        assert data["field_reports"] == [report]
+
+    @pytest.mark.asyncio
+    async def test_service_keys_return_public_skus_without_seller_data(
+        self,
+        client: AsyncClient,
+        session,
+        seller_id_from_token: uuid.UUID,
+        test_category: Category,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(settings, "mod_to_b2b_key", "moderation-reader")
+        monkeypatch.setattr(settings, "b2b_to_mod_key", "moderation-producer")
+        monkeypatch.setattr(settings, "b2b_to_b2c_key", "catalog-reader")
+        product = Product(
+            seller_id=seller_id_from_token,
+            category_id=test_category.id,
+            title="Service card",
+            description="A product description",
+            status=ProductStatus.MODERATED,
+        )
+        session.add(product)
+        await session.flush()
+        images = [
+            {"id": str(uuid.uuid4()), "url": "/front.jpg", "ordering": 0},
+            {"id": str(uuid.uuid4()), "url": "/side.jpg", "ordering": 1},
+        ]
+        sku = SKU(
+            product_id=product.id,
+            name="Red",
+            price=120000,
+            cost_price=95000,
+            article="RED-01",
+            image="/front.jpg",
+            images=images,
+            active_quantity=10,
+            reserved_quantity=2,
+        )
+        session.add(sku)
+        await session.commit()
+
+        path = f"/api/v1/products/{product.id}"
+        for key in (settings.mod_to_b2b_key, settings.b2b_to_b2c_key):
+            response = await client.get(path, headers={"X-Service-Key": key})
+            assert response.status_code == 200
+            data = response.json()
+            assert "moderator_comment" not in data
+            sku_data = data["skus"][0]
+            assert sku_data["stock_quantity"] == 12
+            assert sku_data["active_quantity"] == 10
+            assert sku_data["article"] == "RED-01"
+            assert sku_data["images"] == images
+            assert {"cost_price", "reserved_quantity", "image"}.isdisjoint(sku_data)
+
+        denied = await client.get(path, headers={"X-Service-Key": settings.b2b_to_mod_key})
+        assert denied.status_code == 401
 
     @pytest.mark.asyncio
     async def test_get_others_product_returns_404(
