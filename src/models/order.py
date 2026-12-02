@@ -37,6 +37,9 @@ class Order(Base):
     address_snapshot: Mapped[dict | None] = mapped_column(JSON)
     payment_method_snapshot: Mapped[dict | None] = mapped_column(JSON)
     comment: Mapped[str | None] = mapped_column(Text)
+    cancel_reason: Mapped[str | None] = mapped_column(String(500))
+    cancel_retry_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cancel_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     delivery_address: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_amount: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -61,6 +64,7 @@ class Order(Base):
     __table_args__ = (
         Index("uq_orders_idempotency_key", "idempotency_key", unique=True),
         Index("ix_orders_buyer_id", "buyer_id"),
+        Index("ix_orders_cancel_retry", "status", "cancel_retry_at"),
     )
 
 

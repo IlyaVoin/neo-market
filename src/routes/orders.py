@@ -6,9 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.buyer import require_buyer_id
 from src.database import get_session
+from src.schemas.buyer_checkout import AddressResponse
 from src.schemas.cart import CartValidationResponse
 from src.schemas.errors import Error
 from src.schemas.order import (
+    OrderCancelRequest,
     OrderCheckoutResponse,
     OrderCreateRequest,
     OrderItemResponse,
@@ -30,6 +32,16 @@ router = APIRouter(prefix="/api/v1/orders", tags=["orders"])
 
 
 def _to_response(order, *, model=OrderResponse) -> OrderResponse:
+    address = order.address_snapshot
+    if address is None:
+        address = AddressResponse(
+            id=order.id,
+            country="",
+            city="",
+            street=(order.delivery_address or "")[:200],
+            building="",
+            created_at=order.created_at,
+        )
     return model(
         id=order.id,
         buyer_id=order.buyer_id,
@@ -52,9 +64,10 @@ def _to_response(order, *, model=OrderResponse) -> OrderResponse:
         subtotal=order.total_amount,
         total=order.total_amount,
         total_amount=order.total_amount,
-        address=order.address_snapshot,
+        address=address,
         payment_method=order.payment_method_snapshot,
         comment=order.comment,
+        cancel_reason=order.cancel_reason,
         delivery_address=order.delivery_address,
         created_at=order.created_at,
         updated_at=order.updated_at,
@@ -130,6 +143,7 @@ async def create_order(
 @router.post(
     "/{order_id}/cancel",
     response_model=OrderResponse,
+    response_model_exclude_none=True,
     responses={
         200: {"model": OrderResponse, "description": "CANCELLED или CANCEL_PENDING"},
         401: {"model": Error, "description": "Unauthorized"},
@@ -139,14 +153,14 @@ async def create_order(
 )
 async def cancel_order(
     order_id: uuid.UUID,
+    payload: OrderCancelRequest | None = None,
     session: AsyncSession = Depends(get_session),
     buyer_id: uuid.UUID = Depends(require_buyer_id),
 ) -> OrderResponse:
     service = OrderService(session)
     try:
-        order = await service.cancel_order(buyer_id, order_id)
+        order = await service.cancel_order(buyer_id, order_id, payload.reason if payload else None)
         await session.commit()
-        await session.refresh(order)
     except OrderNotFoundError as exc:
         await session.rollback()
         raise HTTPException(

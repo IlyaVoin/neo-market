@@ -3,8 +3,9 @@ import json
 import logging
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DBAPIError
@@ -25,7 +26,12 @@ from src.services.inventory_service import InventoryService
 
 logger = logging.getLogger(__name__)
 
-CANCELLABLE_STATUSES = frozenset({OrderStatus.CREATED, OrderStatus.PAID})
+CANCELLABLE_STATUSES = (
+    OrderStatus.CREATED,
+    OrderStatus.PAID,
+    OrderStatus.ASSEMBLING,
+    OrderStatus.DELIVERING,
+)
 
 
 class EmptyCartError(Exception):
@@ -334,6 +340,7 @@ class OrderService:
             select(Order)
             .where(Order.id == order_id, Order.buyer_id == buyer_id)
             .options(selectinload(Order.items))
+            .execution_options(populate_existing=True)
         )
         result = await self.session.execute(stmt)
         order = result.scalar_one_or_none()
@@ -341,34 +348,77 @@ class OrderService:
             raise OrderNotFoundError("order not found")
         return order
 
-    async def cancel_order(self, buyer_id: uuid.UUID, order_id: uuid.UUID) -> Order:
+    async def cancel_order(
+        self,
+        buyer_id: uuid.UUID,
+        order_id: uuid.UUID,
+        reason: str | None = None,
+    ) -> Order:
+        claim = (
+            update(Order)
+            .where(
+                Order.id == order_id,
+                Order.buyer_id == buyer_id,
+                Order.status.in_(CANCELLABLE_STATUSES),
+            )
+            .values(status=OrderStatus.CANCEL_PENDING, cancel_reason=reason)
+            .returning(Order.id)
+        )
+        claimed_id = await self.session.scalar(claim)
         order = await self._load_owned(order_id, buyer_id)
-
-        if order.status not in CANCELLABLE_STATUSES:
+        if claimed_id is None:
             raise CancelNotAllowedError(order.status.value)
 
-        # OrderItem имеет sku_id/quantity — формат, который ожидает unreserve.
-        items = list(order.items)
-
-        failure: Exception | None = None
-        if settings.b2b_unavailable:
-            failure = B2BUnavailableError("B2B is unavailable")
-        else:
-            try:
-                await self.inventory.unreserve(order_id, items)
-            except ValueError as exc:
-                failure = exc
-
-        if failure is None:
-            order.status = OrderStatus.CANCELLED
-            await self.session.flush()
-            return order
-
-        # unreserve упал: откатываем возможные частичные правки SKU и
-        # фиксируем намерение отмены (CANCEL_PENDING) для async retry.
-        await self.session.rollback()
-        logger.warning("unreserve failed for order %s, set CANCEL_PENDING: %s", order_id, failure)
-        order = await self._load_owned(order_id, buyer_id)
-        order.status = OrderStatus.CANCEL_PENDING
-        await self.session.flush()
+        await self._finish_cancellation(order)
         return order
+
+    async def _finish_cancellation(self, order: Order) -> None:
+        try:
+            # A failed unreserve rolls back stock changes without releasing the order lock.
+            async with self.session.begin_nested():
+                if settings.b2b_unavailable:
+                    raise B2BUnavailableError("B2B is unavailable")
+                await self.inventory.unreserve(order.id, list(order.items))
+        except (
+            ValueError,
+            B2BUnavailableError,
+            DBAPIError,
+            SQLAlchemyTimeoutError,
+            TimeoutError,
+        ) as exc:
+            order.cancel_retry_attempts += 1
+            delay = min(300, 2 ** min(order.cancel_retry_attempts, 9))
+            order.cancel_retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+            logger.warning("unreserve failed for order %s: %s", order.id, exc)
+        else:
+            order.status = OrderStatus.CANCELLED
+            order.cancel_retry_at = None
+        await self.session.flush()
+
+    async def retry_pending_cancellations(self) -> None:
+        now = datetime.now(UTC)
+        due = (
+            Order.status == OrderStatus.CANCEL_PENDING,
+            or_(Order.cancel_retry_at.is_(None), Order.cancel_retry_at <= now),
+        )
+        stmt = (
+            select(Order.id)
+            .where(*due)
+            .order_by(Order.cancel_retry_at.asc().nullsfirst(), Order.id)
+            .limit(20)
+            .with_for_update(skip_locked=True)
+        )
+        order_ids = (await self.session.scalars(stmt)).all()
+        for order_id in order_ids:
+            # The conditional write also acquires a transaction on SQLite before the savepoint.
+            claim = (
+                update(Order)
+                .where(Order.id == order_id, *due)
+                .values(cancel_retry_at=now + timedelta(seconds=300))
+                .returning(Order.id)
+            )
+            if await self.session.scalar(claim) is None:
+                continue
+            order = await self.session.get(Order, order_id, populate_existing=True)
+            assert order is not None
+            await self._finish_cancellation(order)
